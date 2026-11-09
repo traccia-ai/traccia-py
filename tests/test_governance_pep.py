@@ -1,13 +1,26 @@
+import asyncio
+import collections.abc
 import copy
+import functools
+import gc
+import hashlib
+import hmac
 import importlib
 import json
 import logging
+import sys
+import threading
+import types
+from concurrent.futures import Future, ThreadPoolExecutor
+from decimal import Decimal
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
 from opentelemetry.context import attach as otel_context_attach, detach as otel_context_detach
 
+from traccia import DefiniteFailure, IdempotencyRepeat, idempotency_key, observe
+from traccia.governance.idempotency import Unkeyable, derive_key
 from traccia.governance.pep import check_policy, enforce_llm_call, enforce_tool_call
 from traccia.governance.policy import AgentBlockedError, ApprovalPending, pending_tool_result
 from traccia.instrumentation.requests import _should_skip_http_instrumentation
@@ -366,7 +379,7 @@ def test_trace_ids_format_ints_as_hex():
 
 
 def test_check_http_error_blocks_by_default():
-    # TRC-342: with no setting from Traccia and no override, an outage blocks.
+    # With no setting from Traccia and no override, an outage blocks.
     with runtime_config.run_identity(agent_id="support", pep_enabled=True):
         with patch("traccia.governance.pep._credentials", return_value=("key", "https://app.traccia.ai/v1/traces")):
             with patch("traccia.governance.pep._http_session") as session:
@@ -561,7 +574,7 @@ def test_fail_closed_still_passes_a_real_allow():
                 assert enforce_tool_call("search", {"q": "x"})["id"] == "dec-ok"
 
 
-# TRC-289: freshness evidence must not cross agent/run boundaries.
+# Freshness evidence must not cross agent/run boundaries.
 
 @pytest.fixture
 def governed_tracing():
@@ -892,3 +905,1101 @@ def test_stamp_span_still_stamps_live_and_unsampled_spans():
         assert unsampled.attributes["traccia.policy.decision_id"] == "dec-live"
     finally:
         set_tracer_provider(previous)
+
+
+# Idempotent tools (check -> run -> settle commit/release/unconfirmed/abandon).
+
+IDEM_TOKEN = "6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d"
+API_KEY = "key"
+ENDPOINT = "https://app.traccia.ai/v1/traces"
+DOWNSTREAM = "idk1_" + "b" * 64
+IN_FLIGHT, REPEAT = ["idempotency_in_flight"], ["idempotency_repeat"]
+_JSON = json
+
+
+def _idem_denied(reasons):
+    """What the dashboard adds when a Block idempotency policy's own deny stopped the call."""
+    reason = next((r for r in reasons if r.startswith("idempotency_") and "unkeyable" not in r), None)
+    return {"idempotency_denied": reason} if reason else {}
+
+
+def _reply(status, body):
+    return MagicMock(status_code=status, json=lambda: body)
+
+
+class IdemServer:
+    """The policy server for idempotent tools.
+
+    A check reserves the call's key unless the next ``script`` entry or the tool's ``deny`` entry
+    denies it (reasons, or a ``(reasons, obligations)`` pair). Settles are answered from
+    ``settle_replies`` ((status, body) or an exception), then 200 ok. ``serialize``: round-trip
+    bodies through JSON, as requests does.
+    """
+
+    def __init__(self):
+        self.checks, self.settles, self.slept = [], [], []
+        self.script, self.deny, self.settle_replies = [], {}, []
+        self.downstream_key = None
+        self.obligations = None
+        self.unreachable = False
+        self.serialize = False
+        self.on_check = self.on_settle = None
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        if self.serialize:
+            json = _JSON.loads(_JSON.dumps(json, allow_nan=False))
+        if url.endswith("/check"):
+            self.checks.append(json)
+            if self.unreachable:
+                raise ConnectionError("unreachable")
+            if self.on_check:
+                self.on_check(json)
+            denial = self.script.pop(0) if self.script else self.deny.get(json["action"]["name"])
+            if denial is not None:
+                reasons, obligations = denial if isinstance(denial, tuple) else (denial, _idem_denied(denial))
+                return _reply(200, {"id": "dec-deny", "effect": "deny", "would_have": False,
+                                    "reasons": reasons, "obligations": obligations})
+            obligations = {}
+            idem = (json.get("context") or {}).get("idempotency") or {}
+            if idem.get("key"):
+                obligations["idempotency"] = {"key": idem["key"], "token": IDEM_TOKEN, "window_s": 3600}
+            if self.downstream_key is not None:
+                obligations["idempotency_downstream_key"] = self.downstream_key
+            if self.obligations is not None:
+                obligations = self.obligations
+            return _reply(200, {"id": "dec-idem", "effect": "allow", "would_have": False, "reasons": [],
+                                "obligations": obligations})
+        if self.on_settle:
+            self.on_settle(json)
+        self.settles.append(json)
+        reply = self.settle_replies.pop(0) if self.settle_replies else (200, {"ok": True})
+        if isinstance(reply, BaseException):
+            raise reply
+        return _reply(*reply)
+
+
+@pytest.fixture
+def idem_server(monkeypatch):
+    from traccia import get_tracer_provider, set_tracer_provider
+    from traccia.governance import tool_call
+    from traccia.tracer.provider import TracerProvider
+
+    server = IdemServer()
+    # A fake clock for in-flight waits: sleeps are recorded, not slept; jitter is off (own test).
+    now = [0.0]
+
+    def sleep(seconds):
+        server.slept.append(seconds)
+        now[0] += seconds
+
+    async def async_sleep(seconds):
+        sleep(seconds)
+
+    monkeypatch.setattr(tool_call, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(tool_call, "_sleep", sleep)
+    monkeypatch.setattr(tool_call, "_async_sleep", async_sleep)
+    monkeypatch.setattr(tool_call, "_jittered", lambda delay: delay)
+    monkeypatch.setattr("traccia.governance.pep._credentials", lambda: (API_KEY, ENDPOINT))
+    session = MagicMock()
+    session.post.side_effect = server.post
+    monkeypatch.setattr("traccia.governance.pep._http_session", session)
+    previous = get_tracer_provider()
+    set_tracer_provider(TracerProvider())
+    yield server
+    set_tracer_provider(previous)
+
+
+def _identity(pep=True, **kwargs):
+    return runtime_config.run_identity(pep_enabled=pep, agent_id="a1", **kwargs)
+
+
+def idem_tool(name, pep=True, **opts):
+    """An idempotent ``@govern(as_type="tool")`` tool; ``pep=False`` builds the same spec under
+    @observe, to cover keying with checks off."""
+    if pep:
+        from traccia.governance.govern import govern
+
+        return govern(name=name, as_type="tool", idempotent=True, **opts)
+    from traccia.instrumentation.decorator import _build_idempotency_spec
+
+    def decorator(fn):
+        options = dict(key_fields=None, unconfirmed_on=None, release_on=None, release_unconfirmed=False,
+                       idempotency_scope=None, key_extra=None, in_flight_wait_s=None, key_types=None)
+        options.update(opts)
+        spec = _build_idempotency_spec(fn, name=name, as_type="tool", idempotent=True, **options)
+        return observe(name=name, as_type="tool", _idempotency_spec=spec)(fn)
+
+    return decorator
+
+
+def _current_span():
+    from traccia.context import get_current_span
+
+    return get_current_span()
+
+
+def _keyed(call_key, api_key=API_KEY):
+    """What a tool passes downstream with no per-attempt key: the call key, keyed by the API key."""
+    return "idk1_" + hmac.new(api_key.encode(), call_key.encode(), hashlib.sha256).hexdigest()
+
+
+def _outcomes(server):
+    return [s["idempotency"]["outcome"] for s in server.settles]
+
+
+def _run(is_async, coro_fn):
+    return asyncio.run(coro_fn()) if is_async else coro_fn()
+
+
+# --- the call lifecycle ----------------------------------------------------------------------------
+
+
+def test_a_successful_idempotent_call_commits(idem_server):
+    seen = {}
+
+    @idem_tool("send_email", key_fields=["to"])
+    def send_email(to, text):
+        seen["key"], seen["span"] = idempotency_key(), _current_span()
+        return {"sent": True}
+
+    with _identity():
+        assert send_email("x@y.z", "hello") == {"sent": True}
+
+    [check] = idem_server.checks
+    key = derive_key("a1", "send_email", {"to": "x@y.z"})
+    assert check["action"]["idempotent"] is True
+    # the check carries the offline key, so a fresh attempt after a lost answer adopts it
+    assert check["context"]["idempotency"] == {"key": key, "fallback_key": _keyed(key), "source": "code", "in_code": True}
+    assert seen["key"] == _keyed(key)
+    [settle] = idem_server.settles
+    assert settle["idempotency"] == {"key": key, "token": IDEM_TOKEN, "window_s": 3600, "outcome": "commit"}
+    assert settle["release"] is False and settle["agent_id"] == "a1"
+    assert "reserved_usd" not in settle
+    assert "hello" not in json.dumps(settle)
+    # spans carry the downstream key, never the call key
+    assert seen["span"].attributes["traccia.idempotency.downstream_key"] == _keyed(key)
+    assert "traccia.idempotency.key" not in seen["span"].attributes
+
+
+class ProviderUnavailable(Exception):
+    pass
+
+
+@pytest.mark.parametrize("is_async, opts, fail, outcome", [
+    pytest.param(False, {}, DefiniteFailure("card declined"), "release", id="a definite failure"),
+    # anything not known to be definite is held, the tool's own errors included
+    pytest.param(False, {}, ValueError("card declined"), "unconfirmed", id="the tool's own error"),
+    pytest.param(False, {"release_on": [ProviderUnavailable]}, ProviderUnavailable("rejected"), "release",
+                 id="an error the author says is definite"),
+    pytest.param(False, {}, TimeoutError("read timed out"), "unconfirmed", id="TimeoutError"),
+    # a cancelled call may already have done its side effect
+    pytest.param(True, {}, asyncio.CancelledError(), "unconfirmed", id="cancelled in the body, async"),
+    pytest.param(False, {"unconfirmed_on": [ProviderUnavailable]}, ProviderUnavailable("503 after sending"),
+                 "unconfirmed", id="an error the author lists"),
+    # a downstream that dedupes by the key (Stripe): let the retry through with the same key
+    pytest.param(False, {"release_unconfirmed": True}, TimeoutError("read timed out"), "abandon",
+                 id="release_unconfirmed"),
+])
+def test_settle_by_outcome(idem_server, is_async, opts, fail, outcome):
+    if is_async:
+        @idem_tool("charge", **opts)
+        async def charge(amount):
+            raise fail
+    else:
+        @idem_tool("charge", **opts)
+        def charge(amount):
+            raise fail
+
+    async def call_async():
+        with _identity():
+            await charge(10)
+
+    def call():
+        if is_async:
+            return asyncio.run(call_async())
+        with _identity():
+            charge(10)
+
+    with pytest.raises(type(fail)):
+        call()
+    [settle] = idem_server.settles
+    assert settle["idempotency"]["outcome"] == outcome
+    assert settle["idempotency"]["key"] == derive_key("a1", "charge", {"amount": 10})
+    assert settle["release"] is True  # not a commit: no USD is charged
+
+
+def test_cancelling_an_async_tool_during_its_check_abandons_once_the_check_returns(idem_server):
+    from traccia.governance.pep import flush_pending_settles
+
+    check_started, release_check, release_settle = threading.Event(), threading.Event(), threading.Event()
+
+    def hold(_body):
+        check_started.set()
+        release_check.wait(5)
+
+    idem_server.on_check = hold
+    idem_server.on_settle = lambda _body: release_settle.wait(5)
+    ran = []
+
+    @idem_tool("charge_async")
+    async def charge_async(amount):
+        ran.append(True)
+
+    async def call():
+        with _identity():
+            task = asyncio.ensure_future(charge_async(10))
+            await asyncio.to_thread(check_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert idem_server.settles == []  # the check is still pending
+        release_check.set()
+
+    asyncio.run(call())  # returns once the check has, which starts the abandon in the background
+    threading.Timer(0.05, release_settle.set).start()
+    flush_pending_settles()  # waits for that settle
+    assert ran == []
+    assert _outcomes(idem_server) == ["abandon"]  # the tool never ran: keep its attempt
+
+
+@pytest.mark.parametrize("replies, attempts, stamped", [
+    pytest.param([], 1, False, id="applied"),
+    pytest.param([ConnectionError("down"), ConnectionError("down")], 2, True, id="unreachable twice"),
+    pytest.param([(409, {"detail": "bad token"})], 1, True, id="a 4xx is lost, not retried"),
+])
+def test_settle_delivery(idem_server, replies, attempts, stamped):
+    """A settle that raises or gets a 5xx is tried once more; one that is lost is stamped on the span."""
+    idem_server.settle_replies = list(replies)
+    seen = {}
+
+    @idem_tool("send_email")
+    def send_email(to):
+        seen["span"] = _current_span()
+        return "ok"
+
+    with _identity():
+        assert send_email("x@y.z") == "ok"
+    assert _outcomes(idem_server) == ["commit"] * attempts
+    assert seen["span"].attributes.get("traccia.idempotency.settle_failed") is (True if stamped else None)
+
+
+@pytest.mark.parametrize("cause", ["unreachable, open fail mode", "the dashboard could not assign it"])
+def test_an_unknown_downstream_key_blocks_the_call(idem_server, cause):
+    if cause == "unreachable, open fail mode":
+        idem_server.unreachable = True
+    else:
+        idem_server.obligations = {"idempotency_downstream_key_unknown": True}
+    ran = []
+
+    @idem_tool("send_email")
+    def send_email(to):
+        ran.append(to)
+
+    with _identity(pep_fail_mode="open"), pytest.raises(AgentBlockedError) as blocked:
+        send_email("x@y.z")
+    assert "idempotency_downstream_key_unknown" in blocked.value.reasons
+    assert ran == [] and len(idem_server.checks) == 1 and idem_server.settles == []
+
+
+def test_an_idempotent_tool_with_non_json_arguments_is_checked(idem_server):
+    import dataclasses
+    import enum
+    import uuid
+    from datetime import date, datetime, timezone
+
+    idem_server.serialize = True
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    @dataclasses.dataclass
+    class Line:
+        sku: str
+        qty: Decimal
+
+    class Model:
+        def model_dump(self, mode="python"):
+            return {"mode": mode}
+
+    @idem_tool("refund", key_fields=["amount", "at"])
+    def refund(amount, at, client, ref, day, color, line, model, tags, secret):
+        return idempotency_key()
+
+    secret = type("ApiClient", (), {"__repr__": lambda self: "ApiClient(token=sk_live_x)"})()
+    with _identity(pep_fail_mode="closed"):
+        key = refund(
+            Decimal("10.5"), datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), object(),
+            uuid.UUID("6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d"), date(2026, 1, 2), Color.RED,
+            Line("a", Decimal("2")), Model(), ("x", {1}), secret,
+        )
+
+    [check] = idem_server.checks
+    assert key == _keyed(check["context"]["idempotency"]["key"])
+    assert check["context"]["input"] == {
+        "amount": "10.5",
+        "at": "2026-01-02T03:04:05+00:00",
+        "client": "<object>",
+        "ref": "6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d",
+        "day": "2026-01-02",
+        "color": "red",
+        "line": {"sku": "a", "qty": "2"},
+        "model": {"mode": "json"},
+        "tags": ["x", [1]],
+        "secret": "<ApiClient>",
+    }
+    assert "sk_live" not in json.dumps(check)
+
+
+# --- denials ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("denial, opts, repeat", [
+    # the server's idempotency_denied obligation says an idempotency policy itself denied the call
+    pytest.param(["idempotency_repeat"], {}, ("idempotency_repeat", True), id="a repeat: already done"),
+    pytest.param(["idempotency_in_flight"], {"in_flight_wait_s": 0}, ("idempotency_in_flight", False),
+                 id="in flight, not waited"),
+    pytest.param(["High-Risk Tool blocked charge"], {}, None, id="another policy"),
+    # an Observe policy's idempotency reason beside another deny carries no obligation: a plain block
+    pytest.param((["Spend cap exceeded", "idempotency_repeat"], {}), {}, None, id="an observed repeat beside a block"),
+])
+def test_denials(idem_server, denial, opts, repeat):
+    from traccia import AgentBlockedError
+
+    idem_server.deny = {"charge": denial}
+
+    @idem_tool("charge", **opts)
+    def charge(amount):
+        raise AssertionError("a denied tool must not run")
+
+    with _identity():
+        with pytest.raises(AgentBlockedError) as info:  # existing handlers still catch it
+            charge(10)
+    if repeat is None:
+        assert not isinstance(info.value, IdempotencyRepeat)
+    else:
+        assert isinstance(info.value, IdempotencyRepeat)
+        assert (info.value.reason, info.value.already_done) == repeat
+        assert info.value.reasons == [repeat[0]]
+    assert len(idem_server.checks) == 1 and idem_server.settles == []
+
+
+# --- keying ------------------------------------------------------------------------------------------
+
+
+def k_refund(order_id, currency="usd", note=None, retries=0):
+    return idempotency_key()
+
+
+_MISSING = object()
+
+
+def k_notify(to, channel=_MISSING):
+    return idempotency_key()
+
+
+def k_kwargs(**kwargs):
+    return idempotency_key()
+
+
+def k_digest(user_id=None, plan="free", request_id=None):
+    return idempotency_key()
+
+
+def k_tag(label, cls):
+    return idempotency_key()
+
+
+def k_transfer(account, /, **opts):
+    return idempotency_key()
+
+
+def k_hinted(customer: str, page: int = 1):
+    return idempotency_key()
+
+
+def k_plain(customer, page=1):
+    return idempotency_key()
+
+
+def k_issue_refund(order_id, amount, refund_all=None):
+    return idempotency_key()
+
+
+def k_publish(doc, version=1):
+    return idempotency_key()
+
+
+def k_send_email(to, template="welcome", **kwargs):
+    return idempotency_key()
+
+
+_REFUND_TYPES = {"order_id": "string", "amount": "number", "refund_all": "boolean"}
+_LOOKUP_TYPES = {"customer": "string", "page": "number"}
+
+
+@pytest.mark.parametrize("fn, name, opts, args, kwargs, material", [
+    # Node has no parameter defaults: an argument left at its default keys as if left out
+    pytest.param(k_refund, "refund", {}, ("o1",), {}, {"order_id": "o1"}, id="defaults left out"),
+    pytest.param(k_refund, "refund", {}, ("o1",), {"currency": "usd", "retries": 0}, {"order_id": "o1"},
+                 id="defaults passed"),
+    pytest.param(k_refund, "refund", {}, ("o1",), {"currency": "eur"}, {"order_id": "o1", "currency": "eur"},
+                 id="a value other than the default"),
+    pytest.param(k_notify, "notify", {}, ("x@y.z",), {}, {"to": "x@y.z"}, id="a sentinel default"),
+    pytest.param(k_kwargs, "send_email", {"key_fields": ["to"]}, (), {"to": "x@y.z", "body": "hi"}, {"to": "x@y.z"},
+                 id="key_fields reach kwargs"),
+    # with both key fields at their default, a changing request id must not key the call
+    pytest.param(k_digest, "send_digest", {"key_fields": ["user_id", "plan"]}, (), {"request_id": "r1"}, {},
+                 id="key fields at their defaults ignore noise"),
+    pytest.param(k_transfer, "transfer", {}, ("acct_B",), {"memo": "x"}, {"account": "acct_B", "memo": "x"},
+                 id="positional-only and kwargs"),
+    # Node cannot read types: hints never coerce, only explicit key_types do
+    pytest.param(k_hinted, "lookup", {}, (42,), {}, {"customer": 42}, id="type hints do not coerce"),
+    pytest.param(k_issue_refund, "issue_refund", {"key_types": _REFUND_TYPES}, (123, "10.50", "true"), {},
+                 {"order_id": "123", "amount": Decimal("10.5"), "refund_all": True}, id="key_types on drifting types"),
+    pytest.param(k_publish, "publish", {"key_types": {"version": "string"}}, ("d", 1), {}, {"doc": "d"},
+                 id="key_types leave out a default they convert"),
+    pytest.param(k_send_email, "send_email", {"key_fields": ["to", "cc?", "template"]}, ("x@y.z",), {}, {"to": "x@y.z"},
+                 id="an optional key field left out"),
+])
+def test_keying_through_the_decorator(idem_server, fn, name, opts, args, kwargs, material, pep=True):
+    tool = idem_tool(name, pep=pep, **opts)(fn)
+    with _identity(pep=pep):
+        key = tool(*args, **kwargs)
+    call_key = derive_key("a1", name, material)
+    assert key == _keyed(call_key)
+    assert [c["context"]["idempotency"]["key"] for c in idem_server.checks] == ([call_key] if pep else [])
+
+
+def file_ticket_for_test(cls, title):  # a plain function whose first parameter is data
+    return idempotency_key()
+
+
+def _method_calls(pep=True):
+    """Tool calls through methods, keyed by case: self or cls is left out only for a method."""
+    tool = functools.partial(idem_tool, pep=pep)
+
+    class Mailer:
+        @tool("send_email")
+        def send(self, to):
+            return idempotency_key()
+
+    class Repo:
+        @classmethod
+        @tool("make")
+        def make(cls, size):
+            return idempotency_key()
+
+    class Desk:
+        def __init__(self, owner):
+            self.owner = owner
+
+        @tool("assign")
+        def assign(self, ticket_id):
+            return idempotency_key()
+
+    class Payments:
+        pass
+
+    def _refund(self, order_id):
+        return idempotency_key()
+
+    def tool_method(fn):
+        @functools.wraps(fn)
+        def inner(self, *a, **k):
+            return fn(self, *a, **k)
+        return tool("cancel")(inner)
+
+    def logged(fn):
+        @functools.wraps(fn)
+        def inner(*a, **k):
+            return fn(*a, **k)
+        return inner
+
+    # attached after the class: a mixin, Payments.refund = observe(...)(_refund)
+    Payments.refund = tool("refund")(_refund)
+    Payments.cancel = tool_method(lambda self, order_id: idempotency_key())
+    Payments.create = classmethod(tool("create")(lambda cls, name: idempotency_key()))
+    Payments.wrapped = logged(tool("refund_wrapped")(_refund))
+    bound_tool = tool("refund_bound")(_refund)
+    ticket = tool("file_ticket")(file_ticket_for_test)
+
+    @tool("tag")
+    def tag(self, label):  # a plain function: "self" is data here
+        return idempotency_key()
+
+    payments = Payments()
+    payments.bound = types.MethodType(bound_tool, payments)
+    return {
+        "method": lambda: Mailer().send("x@y.z"),
+        "classmethod": lambda: Repo.make(3),
+        "plain function with cls first": lambda: ticket("bug", "login fails"),
+        "method on one instance": lambda: Desk("ann").assign("t1"),
+        "method on another instance": lambda: Desk("bob").assign("t1"),
+        "method attached later": lambda: Payments().refund("o1"),
+        "wrapped method attached later": lambda: Payments().cancel("o1"),  # signature follows __wrapped__
+        "classmethod attached later": lambda: Payments.create("n"),
+        "wrapped by another decorator": lambda: Payments().wrapped("o1"),
+        "bound with MethodType": lambda: payments.bound("o1"),
+        "plain function with self first": lambda: tag("gold", "x"),
+    }
+
+
+@pytest.mark.parametrize("case, name, material", [
+    ("method", "send_email", {"to": "x@y.z"}),
+    ("classmethod", "make", {"size": 3}),
+    ("method attached later", "refund", {"order_id": "o1"}),
+    ("wrapped by another decorator", "refund_wrapped", {"order_id": "o1"}),
+    ("plain function with self first", "tag", {"self": "gold", "label": "x"}),
+])
+def test_keying_of_methods(idem_server, case, name, material, pep=True):
+    call = _method_calls(pep)[case]
+    with _identity(pep=pep):
+        key = call()
+    call_key = derive_key("a1", name, material)
+    assert key == _keyed(call_key)
+    if pep:
+        [check] = idem_server.checks
+        assert check["context"]["idempotency"]["key"] == call_key
+        assert check["context"]["input"] == material  # the check sees the same arguments
+    else:
+        assert idem_server.checks == []
+
+
+def _reason_inside():
+    """What idempotency_key() says inside an unkeyable call."""
+    try:
+        idempotency_key()
+    except Unkeyable as exc:
+        return str(exc)
+    raise AssertionError("expected the call to be unkeyable")
+
+
+def u_client(client, to):
+    return _reason_inside()
+
+
+def u_card(card):
+    return _reason_inside()
+
+
+def u_refund(order_id):
+    return _reason_inside()
+
+
+def u_transfer(account, /, **opts):
+    return _reason_inside()
+
+
+def u_notify(*args, **kw):
+    return _reason_inside()
+
+
+def u_amount(order_id, amount):
+    return _reason_inside()
+
+
+class _Card:
+    def model_dump(self, mode="python"):
+        raise RuntimeError("pan 4111111111111111")
+
+
+def _raising_extra(order_id):
+    raise KeyError("secret-tenant-id")
+
+
+_KEY_EXTRA_CALLS = []
+
+
+def _recording_extra(*args, **kwargs):
+    _KEY_EXTRA_CALLS.append(1)
+
+
+@pytest.mark.parametrize("fn, opts, args, kwargs, reason, secret", [
+    pytest.param(u_client, {}, (object(), "x@y.z"), {}, "client is object", None, id="an object argument"),
+    # a raising model_dump() or key_extra may hold raw values: only the type is sent
+    pytest.param(u_refund, {"key_extra": _raising_extra}, ("o1",), {}, "KeyError while computing key_extra", "secret",
+                 id="a raising key_extra"),
+    # a **kwargs entry clashing with a parameter; key_extra is not called for an unkeyable call
+    pytest.param(u_transfer, {"key_extra": _recording_extra}, ("acct_A",), {"account": "memo"},
+                 "**opts entry 'account' has the same name as a parameter", None, id="kwargs entry named like a parameter"),
+    # key_types never fails the call, even on a value it cannot convert
+])
+def test_unkeyable_calls_still_run(idem_server, fn, opts, args, kwargs, reason, secret, pep=True):
+    _KEY_EXTRA_CALLS.clear()
+    tool = idem_tool(fn.__name__, pep=pep, **opts)(fn)
+    with _identity(pep=pep):
+        assert tool(*args, **kwargs) == reason  # it ran; the key accessor says why it has no key
+    sent = [c["context"]["idempotency"] for c in idem_server.checks]
+    assert sent == ([{"unkeyable": reason, "source": "code", "in_code": True}] if pep else [])
+    assert all(c["action"]["idempotent"] is True for c in idem_server.checks)
+    assert idem_server.settles == []  # nothing was reserved
+    assert _KEY_EXTRA_CALLS == []
+    if secret:
+        assert secret not in json.dumps(sent)
+
+
+@pytest.mark.parametrize("pep, downstream, passed", [
+    pytest.param(True, DOWNSTREAM, "per attempt", id="the server's per-attempt key"),
+    pytest.param(True, None, "keyed", id="no per-attempt key"),
+    pytest.param(True, "idk1_short", "keyed", id="a short per-attempt key"),
+    # checks off: the call key HMAC'd with the API key, so receivers cannot reverse it
+    pytest.param(False, DOWNSTREAM, "keyed", id="checks off"),
+])
+def test_downstream_key(idem_server, pep, downstream, passed):
+    idem_server.downstream_key = downstream
+
+    @idem_tool("charge", pep=pep)
+    def charge(amount):
+        return idempotency_key(), _current_span()
+
+    with _identity(pep=pep):
+        key, span = charge(10)
+    call_key = derive_key("a1", "charge", {"amount": 10})
+    expected = DOWNSTREAM if passed == "per attempt" else _keyed(call_key)
+    assert key == expected != call_key
+    assert span.attributes["traccia.idempotency.downstream_key"] == expected
+    assert "traccia.idempotency.key" not in span.attributes  # the call key never goes on a span
+    if pep:
+        [settle] = idem_server.settles
+        assert settle["idempotency"]["key"] == call_key  # settles still name the call key
+    else:
+        assert idem_server.checks == [] and idem_server.settles == []
+
+
+# --- definition validation ---------------------------------------------------------------------------
+
+
+def d_charge(amount):
+    return None
+
+
+def d_send(to, body):
+    return None
+
+
+def d_send_kwargs(to, **kwargs):
+    return None
+
+
+def d_send_cc(to, cc=None):
+    return None
+
+
+def d_gen(x):
+    yield x
+
+
+async def d_agen(x):
+    yield x
+
+
+async def _async_extra(order_id):
+    return {"tenant": "t"}
+
+
+class _AsyncExtra:
+    async def __call__(self, order_id):
+        return {"tenant": "t"}
+
+
+_NAME_ERROR = r"idempotent tools need a name: pass @govern\(name='...'\)"
+
+
+@pytest.mark.parametrize("fn, opts, error, match", [
+    pytest.param(d_charge, {"as_type": "span", "idempotent": True}, ValueError, r"idempotent=True requires as_type='tool'",
+                 id="not a tool"),
+    pytest.param(d_gen, {"idempotent": True}, TypeError, "idempotent tools cannot be generators in v1", id="generator"),
+    # an explicit name is required: a function name is not a stable key part
+    pytest.param(d_charge, {"idempotent": True}, ValueError, _NAME_ERROR, id="no name"),
+    pytest.param(d_send, {"key_fields": ["to"]}, ValueError, "key_fields requires idempotent=True",
+                 id="key_fields without idempotent"),
+    pytest.param(d_send, {"idempotent": True, "key_fields": ()}, ValueError, "key_fields must name at least one parameter",
+                 id="empty key_fields"),
+    pytest.param(d_send, {"idempotent": True, "key_fields": ["to", "cc"]}, ValueError, "key_fields: unknown parameter 'cc'",
+                 id="an unknown key field"),
+    pytest.param(d_send_kwargs, {"name": "send", "idempotent": True, "key_fields": ["to", "cc"]}, None, None,
+                 id="a key field kwargs may carry"),
+    pytest.param(d_charge, {"idempotent": True, "unconfirmed_on": [OSError], "release_unconfirmed": True}, ValueError,
+                 "not both", id="unconfirmed_on and release_unconfirmed"),
+    pytest.param(d_charge, {"idempotent": True, "idempotency_scope": "org"}, ValueError,
+                 "idempotency_scope must be 'agent' or 'workspace'", id="an unknown scope"),
+    pytest.param(d_charge, {"name": "refund", "idempotent": True, "key_extra": {"tenant": "t"}}, TypeError,
+                 "key_extra must be callable", id="key_extra not callable"),
+    # an async key_extra gives a coroutine, never its values: rejected up front
+    pytest.param(d_charge, {"name": "refund", "idempotent": True, "key_extra": _async_extra}, TypeError,
+                 "key_extra must return its values directly", id="async key_extra"),
+    pytest.param(d_charge, {"name": "charge", "idempotent": True, "in_flight_wait_s": -1}, ValueError,
+                 "in_flight_wait_s must be 0 or more seconds", id="negative in_flight_wait_s"),
+    pytest.param(d_charge, {"name": "lookup", "idempotent": True, "key_types": {"amount": "text"}}, ValueError,
+                 "key_types: 'amount' must be 'string', 'number' or 'boolean'", id="an unknown key type"),
+])
+def test_definition_validation(fn, opts, error, match):
+    """The idempotency options are checked when the tool is defined, not when it is called."""
+    from traccia.governance.govern import govern
+
+    opts = {"as_type": "tool", **opts}
+    if error is None:
+        govern(**opts)(fn)
+        return
+    with pytest.raises(error, match=match):
+        govern(**opts)(fn)
+
+
+# --- @govern(as_type="tool") ----------------------------------------------------------------------------
+
+
+def _status_mock():
+    """check_agent_status as @govern calls it, counted."""
+    return patch.object(importlib.import_module("traccia.governance.govern"), "check_agent_status")
+
+
+def test_govern_tool_outside_run_checks_status(governed_tracing):
+    """Outside a governed run, a governed tool is a run of one call."""
+    from traccia.governance.govern import govern
+
+    seen = []
+
+    @govern(agent_id="agent-a", name="lookup", as_type="tool")
+    def lookup(q):
+        seen.append(runtime_config.pep_enabled())
+        return q
+
+    with _status_mock() as status:
+        assert [lookup("a"), lookup("b")] == ["a", "b"]
+    assert [c.args for c in status.call_args_list] == [("agent-a",), ("agent-a",)]
+    assert seen == [True, True]
+    assert runtime_config.pep_enabled() is False  # the run of one ended with the call
+    assert [p["action"]["name"] for p in governed_tracing] == ["lookup", "lookup"]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("override, agent, mode", [
+    pytest.param({}, "agent-a", "open", id="joins the run"),
+    pytest.param({"agent_id": "agent-b"}, "agent-b", "open", id="its own agent"),
+    pytest.param({"policy_fail_mode": "closed"}, "agent-a", "closed", id="its own fail mode"),
+])
+def test_govern_tool_inside_run(governed_tracing, is_async, override, agent, mode):
+    """A governed tool inside a governed run is part of it (no status check, the run's agent and
+    fail mode), unless it names its own agent or fail mode: then it is a run of its own."""
+    from traccia.governance.govern import govern
+
+    seen = []
+
+    def body(q):
+        seen.append((runtime_config.pep_enabled(), runtime_config.get_agent_id(), runtime_config.pep_fail_mode()))
+        return q
+
+    if is_async:
+        @govern(name="lookup", as_type="tool", **override)
+        async def lookup(q):
+            return body(q)
+
+        @govern(agent_id="agent-a", name="run", policy_fail_mode="open")
+        async def run():
+            return [await lookup("a"), await lookup("b")]
+
+        call = lambda: asyncio.run(run())  # noqa: E731
+    else:
+        @govern(name="lookup", as_type="tool", **override)
+        def lookup(q):
+            return body(q)
+
+        @govern(agent_id="agent-a", name="run", policy_fail_mode="open")
+        def run():
+            return [lookup("a"), lookup("b")]
+
+        call = run
+
+    with _status_mock() as status:
+        assert call() == ["a", "b"]
+    own_checks = [(agent,)] * 2 if override else []
+    assert [c.args for c in status.call_args_list] == [("agent-a",)] + own_checks
+    if override:
+        assert status.call_args_list[1].kwargs == {
+            "policy_fail_mode": "closed" if "policy_fail_mode" in override else None, "_store_settings": True}
+    assert seen == [(True, agent, mode)] * 2
+    assert [p["action"]["name"] for p in governed_tracing] == ["lookup", "lookup"]
+
+
+# --- a sync tool that hands back an awaitable --------------------------------------------------------
+
+
+class _CompiledCoroutine(collections.abc.Coroutine):
+    """A coroutine that is not a native one (as Cython or mypyc compile them): only send, throw,
+    close and __await__, no cr_running or cr_frame."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def send(self, value):
+        return self._inner.send(value)
+
+    def throw(self, *args):
+        return self._inner.throw(*args)
+
+    def close(self):
+        return self._inner.close()
+
+    def __await__(self):
+        return self
+
+
+@pytest.mark.filterwarnings("ignore:coroutine .* was never awaited")
+@pytest.mark.parametrize("kind, fate, runs, outcome", [
+    pytest.param("plain value", "returned", True, "commit", id="a plain value commits at once"),
+    pytest.param("coroutine", "completes", True, "commit", id="coroutine completes"),
+    pytest.param("coroutine", "fails", True, "release", id="coroutine fails"),
+    # the work never ran: abandon, so a retry does not wait out the lease
+    pytest.param("coroutine", "cancelled before it starts", False, "abandon", id="coroutine cancelled before it starts"),
+    pytest.param("coroutine", "dropped", False, "abandon", id="coroutine never awaited"),
+    # a returned task runs by itself: dropping it never abandons it
+    pytest.param("task", "completes", True, "commit", id="task completes, dropped by the caller"),
+    # read from the frame's RESUME (3.11+); before that unknown, so held
+    pytest.param("task", "cancelled before it starts", False, "abandon" if sys.version_info >= (3, 11) else "unconfirmed",
+                 id="task cancelled before it starts"),
+    pytest.param("task", "cancelled while running", True, "unconfirmed", id="task cancelled while running"),
+    # whether a non-native coroutine ran is not known: a cancel is held, never abandoned
+    pytest.param("compiled task", "cancelled before it starts", False, "unconfirmed",
+                 id="task of a non-native coroutine cancelled"),
+    pytest.param("future", "dropped", False, "abandon", id="future dropped unfinished"),
+    # cancel() can succeed while a run_coroutine_threadsafe coroutine is running: held
+    pytest.param("concurrent future", "cancelled", False, "unconfirmed", id="concurrent future cancelled"),
+])
+def test_deferred_awaitables(idem_server, kind, fate, runs, outcome):
+    """A sync tool that returns an awaitable settles when the work ends, not when it returns."""
+    from traccia.governance.pep import flush_pending_settles
+
+    ran, seen = [], {}
+    errors = {"fails": DefiniteFailure("declined"), "times out": TimeoutError("read timed out")}
+    gate = threading.Event()
+    pool = ThreadPoolExecutor(1)
+
+    async def work(order_id):
+        ran.append(order_id)
+        try:
+            seen["key"] = idempotency_key()  # bound while the work runs
+        except RuntimeError:
+            seen["key"] = None
+        seen["settles while running"] = len(idem_server.settles)
+        if fate == "cancelled while running":
+            await asyncio.sleep(10)
+        await asyncio.sleep(0)
+        if fate in errors:
+            raise errors[fate]
+        return "ok"
+
+    def work_in_thread(order_id):
+        gate.wait(5)
+        ran.append(order_id)
+        if fate in errors:
+            raise errors[fate]
+        return "ok"
+
+    @idem_tool("charge")
+    def charge(order_id):
+        if kind == "plain value":
+            ran.append(order_id)
+            return "ok"
+        if kind == "coroutine":
+            return work(order_id)
+        if kind == "task":
+            return asyncio.get_running_loop().create_task(work(order_id))
+        if kind == "compiled task":
+            return asyncio.get_running_loop().create_task(_CompiledCoroutine(work(order_id)))
+        if kind == "future":
+            return asyncio.get_running_loop().create_future()
+        if fate == "cancelled":
+            return Future()
+        return pool.submit(work_in_thread, order_id)
+
+    async def main():
+        with _identity():
+            returned = charge("o1")
+            seen["settles at return"] = len(idem_server.settles)
+            if kind == "plain value":
+                assert returned == "ok"
+            elif fate == "dropped":
+                del returned
+                gc.collect()
+            elif kind == "future":
+                returned.set_result("ok")
+                await asyncio.sleep(0)
+            elif kind == "concurrent future":
+                if fate == "cancelled":
+                    returned.cancel()
+                else:
+                    gate.set()
+                    if fate == "fails":
+                        assert isinstance(returned.exception(5), DefiniteFailure)
+                    else:
+                        assert returned.result(5) == "ok"
+            elif fate == "completes" and kind == "task":
+                del returned  # dropping a task never abandons it
+                gc.collect()
+                for _ in range(5000):  # until the task has finished
+                    if len(asyncio.all_tasks()) == 1:
+                        break
+                    await asyncio.sleep(0.001)
+            elif fate == "completes":
+                assert await returned == "ok"
+            elif fate.startswith("cancelled"):
+                waiter = asyncio.ensure_future(returned) if kind == "coroutine" else returned
+                if fate == "cancelled while running":
+                    while not ran:
+                        await asyncio.sleep(0)
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            else:
+                with pytest.raises(type(errors[fate])):
+                    await returned
+
+    try:
+        asyncio.run(main())
+    finally:
+        gate.set()
+        pool.shutdown(wait=True)
+    gc.collect()
+    flush_pending_settles()
+    assert seen["settles at return"] == (1 if kind == "plain value" else 0)
+    assert ran == (["o1"] if runs else [])
+    if runs and kind in ("coroutine", "task", "compiled task"):
+        assert seen["key"] == _keyed(derive_key("a1", "charge", {"order_id": "o1"}))
+        assert seen["settles while running"] == 0
+    assert _outcomes(idem_server) == [outcome]
+
+
+# --- a call denied as in flight waits and checks again ----------------------------------------------
+
+
+def _run_as(runner, sync_tool, async_tool, *args):
+    if runner == "sync":
+        with _identity():
+            return sync_tool(*args)
+
+    async def main():
+        with _identity():
+            if runner == "async":
+                return await async_tool(*args)
+            if runner == "sync on the event loop thread":
+                return sync_tool(*args)
+            return await asyncio.to_thread(sync_tool, *args)  # off the loop: waiting is harmless
+    return asyncio.run(main())
+
+
+@pytest.mark.parametrize("script, wait, runner, result, slept, rechecks", [
+    pytest.param([IN_FLIGHT, IN_FLIGHT, None], None, "sync", "charged", [0.5, 1.0], [None, True, True],
+                 id="waits and runs once the first call failed"),
+    pytest.param([IN_FLIGHT, REPEAT], None, "sync", ("idempotency_repeat", True), [0.5], [None, True],
+                 id="ends as a repeat: already done"),
+    pytest.param([IN_FLIGHT] * 50, 5, "sync", ("idempotency_in_flight", False), [0.5, 1.0, 2.0],
+                 [None, True, True, True], id="gives up after its limit"),
+    # sleeping on the loop would freeze it: raise at once
+    pytest.param([IN_FLIGHT, None], None, "sync on the event loop thread", ("idempotency_in_flight", False), [], [None],
+                 id="a sync tool on the event loop thread does not wait"),
+])
+def test_in_flight(idem_server, script, wait, runner, result, slept, rechecks):
+    idem_server.script = list(script)
+    opts = {} if wait is None else {"in_flight_wait_s": wait}
+    ran = []
+
+    @idem_tool("charge", **opts)
+    def charge(amount):
+        ran.append(amount)
+        return "charged"
+
+    @idem_tool("charge", **opts)
+    async def charge_async(amount):
+        ran.append(amount)
+        return "charged"
+
+    if isinstance(result, tuple):
+        with pytest.raises(IdempotencyRepeat) as info:
+            _run_as(runner, charge, charge_async, 10)
+        assert (info.value.reason, info.value.already_done) == result
+        assert ran == [] and idem_server.settles == []
+    else:
+        assert _run_as(runner, charge, charge_async, 10) == result
+        assert ran == [10] and _outcomes(idem_server) == ["commit"]
+    assert idem_server.slept == slept
+    # rechecks are flagged, so the server neither counts nor stores them
+    assert [c["context"]["idempotency"].get("recheck") for c in idem_server.checks] == rechecks
+
+
+@pytest.mark.parametrize("script, pep, is_async, same_args, result, checks, outcomes", [
+    # under Block the inner call is denied at once (no wait); the outer one is held
+    pytest.param([None, IN_FLIGHT], True, False, True, ("idempotency_in_flight", False), 2, ["unconfirmed"],
+                 id="under Block"),
+    # with Observe, Warn or no idempotency policy the server allows it: no local block
+    pytest.param([], True, False, True, "inner", 2, ["commit", "commit"], id="without a Block policy"),
+    pytest.param([], False, False, True, "inner", 0, [], id="with checks off"),
+])
+def test_a_tool_calling_itself(idem_server, script, pep, is_async, same_args, result, checks, outcomes):
+    idem_server.script = list(script)
+
+    def inner_order(order_id):
+        return order_id if same_args else order_id + "-2"
+
+    @idem_tool("refund", pep=pep, key_fields=["order_id"], in_flight_wait_s=30)
+    def refund(order_id, depth=0):
+        return refund(inner_order(order_id), depth=1) if depth == 0 else "inner"
+
+    @idem_tool("refund", pep=pep, key_fields=["order_id"], in_flight_wait_s=30)
+    async def refund_async(order_id, depth=0):
+        return await refund_async(inner_order(order_id), depth=1) if depth == 0 else "inner"
+
+    async def call_async():
+        with _identity(pep=pep):
+            return await refund_async("o1")
+
+    def call():
+        with _identity(pep=pep):
+            return refund("o1")
+
+    if isinstance(result, tuple):
+        with pytest.raises(IdempotencyRepeat) as info:
+            _run(is_async, call_async if is_async else call)
+        assert (info.value.reason, info.value.already_done) == result
+    else:
+        assert _run(is_async, call_async if is_async else call) == result
+    assert idem_server.slept == []
+    assert len(idem_server.checks) == checks
+    assert _outcomes(idem_server) == outcomes
+
+
+@pytest.mark.parametrize("is_async, outer_raises_its_own, outer_outcome", [
+    pytest.param(False, False, "unconfirmed", id="an inner tool's failure, sync"),
+    pytest.param(False, True, "release", id="the outer tool's own failure"),
+])
+def test_only_a_tools_own_definite_failure_releases_it(idem_server, is_async, outer_raises_its_own, outer_outcome):
+    if is_async:
+        @idem_tool("reserve_stock")
+        async def reserve_stock(order):
+            raise DefiniteFailure("out of stock")
+
+        @idem_tool("checkout")
+        async def checkout(order):
+            try:
+                await reserve_stock(order)
+            except DefiniteFailure as err:
+                if outer_raises_its_own:
+                    raise DefiniteFailure("nothing charged") from err
+                raise
+    else:
+        @idem_tool("reserve_stock")
+        def reserve_stock(order):
+            raise DefiniteFailure("out of stock")
+
+        @idem_tool("checkout")
+        def checkout(order):
+            try:
+                reserve_stock(order)
+            except DefiniteFailure as err:
+                if outer_raises_its_own:
+                    raise DefiniteFailure("nothing charged") from err
+                raise
+
+    with _identity(), pytest.raises(DefiniteFailure):
+        asyncio.run(checkout("o1")) if is_async else checkout("o1")
+    assert _outcomes(idem_server) == ["release", outer_outcome]
+

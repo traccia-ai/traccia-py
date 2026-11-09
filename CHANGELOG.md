@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- Inside a `@govern` run, a tool listed on the dashboard's Idempotency Required policy is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), even if its code does not mark it. Dashboard settings override the code's; code-only options (`key_extra`, `release_on`, `unconfirmed_on`, `in_flight_wait_s`) are kept. A call missing a dashboard key field is unkeyable (logged once per tool)
+- The agent status request sends `X-Traccia-Caps: idempotency_tools`
+- A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
+
+### Changed
+- **Breaking:** the idempotency options (`idempotent`, `key_fields`, `key_types`, `key_extra`, `idempotency_scope`, `unconfirmed_on`, `release_on`, `release_unconfirmed`, `in_flight_wait_s`) are taken by `@govern(as_type="tool", ...)` only; `@observe` raises `TypeError` for them
+- A `@govern(as_type="tool")` tool called inside a `@govern` run joins that run (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agent_id`, `policy_fail_mode` or `fail_open`
+- `check_agent_status()` called by your code no longer changes the current run's dashboard settings
+
 ## [0.1.35] - 2026-11-21
 
 ### Added
