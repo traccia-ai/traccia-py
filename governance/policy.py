@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from traccia import client_config
+from traccia import client_config, runtime_config
 from traccia.governance import fail_mode
 from traccia.governance.config import gov_config
 
@@ -22,6 +22,9 @@ logger = logging.getLogger("traccia.governance")
 DEFAULT_STATUS_PATH = "/api/v1/agents/{agent_id}/status"
 AGENT_STATUSES = ("allowed", "soft_block", "hard_block")
 DEFAULT_BLOCK_PATH = "/api/v1/agents/{agent_id}/blocks"
+# Asks the status check for the dashboard's idempotency settings (idempotency_tools in the answer).
+CAPS_HEADER = "X-Traccia-Caps"
+CAPS = "idempotency_tools"
 
 
 class AgentBlockedError(Exception):
@@ -32,6 +35,35 @@ class AgentBlockedError(Exception):
         self.decision_id = decision_id
         self.remaining_budget_usd = remaining_budget_usd
         self.reasons = reasons or []
+
+
+IDEMPOTENCY_REPEAT = "idempotency_repeat"
+IDEMPOTENCY_UNCONFIRMED = "idempotency_unconfirmed"
+IDEMPOTENCY_IN_FLIGHT = "idempotency_in_flight"
+IDEMPOTENCY_DENY_REASONS = (IDEMPOTENCY_REPEAT, IDEMPOTENCY_UNCONFIRMED, IDEMPOTENCY_IN_FLIGHT)
+
+
+class IdempotencyRepeat(AgentBlockedError):
+    """An idempotent tool was denied as a repeat of a call with the same key.
+
+    ``reason``: ``idempotency_repeat`` (the earlier call finished), ``idempotency_unconfirmed``
+    (it may or may not have happened) or ``idempotency_in_flight``. ``already_done`` is True only
+    for a finished one, so a retried compound tool can skip a step that already ran::
+
+        try:
+            charge(order_id, amount)
+        except traccia.IdempotencyRepeat as exc:
+            if not exc.already_done:
+                raise
+    """
+
+    def __init__(self, message: str, *, reason: str, **kwargs):
+        super().__init__(message, **kwargs)
+        self.reason = reason
+
+    @property
+    def already_done(self) -> bool:
+        return self.reason == IDEMPOTENCY_REPEAT
 
 
 class GovernanceConfigError(AgentBlockedError):
@@ -68,30 +100,37 @@ def pending_tool_result(error: ApprovalPending) -> dict:
 
 
 class AgentStatusCache:
-    """Thread-safe TTL cache for agent status responses."""
+    """Thread-safe TTL cache for agent status responses, with the agent's idempotency settings."""
 
     def __init__(self, ttl_seconds: int = 60) -> None:
         self.ttl_seconds = ttl_seconds
-        self._cache: Dict[Any, Tuple[float, str, Optional[str]]] = {}
+        self._cache: Dict[Any, Tuple[float, str, Optional[str], Dict[str, Dict]]] = {}
         # When the request behind each entry was sent (fail_mode clock): a status
-        # fetched before the key was rejected no longer holds (TRC-342).
+        # fetched before the key was rejected no longer holds.
         self._sent_at: Dict[Any, float] = {}
         self._lock = threading.Lock()
 
-    def get(self, key: Any) -> Optional[Tuple[str, Optional[str]]]:
+    def get(self, key: Any) -> Optional[Tuple[str, Optional[str], Dict[str, Dict]]]:
         with self._lock:
             entry = self._cache.get(key)
             if not entry:
                 return None
-            timestamp, status, policy_id = entry
+            timestamp, status, policy_id, tools = entry
             if time.time() - timestamp < self.ttl_seconds:
-                return status, policy_id
+                return status, policy_id, tools
             del self._cache[key]
             return None
 
-    def set(self, key: Any, status: str, policy_id: Optional[str] = None, sent_at: Optional[float] = None) -> None:
+    def set(
+        self,
+        key: Any,
+        status: str,
+        policy_id: Optional[str] = None,
+        sent_at: Optional[float] = None,
+        idempotency_tools: Optional[Dict[str, Dict]] = None,
+    ) -> None:
         with self._lock:
-            self._cache[key] = (time.time(), status, policy_id)
+            self._cache[key] = (time.time(), status, policy_id, dict(idempotency_tools or {}))
             self._sent_at[key] = fail_mode._now() if sent_at is None else sent_at
 
     def sent_at(self, key: Any) -> float:
@@ -172,6 +211,15 @@ def _block_url(base_url: str, agent_id: str) -> str:
     return f"{base_url}{DEFAULT_BLOCK_PATH.format(agent_id=agent_id)}"
 
 
+def _idempotency_tools(answer: Dict[str, Any]) -> Dict[str, Dict]:
+    """The answer's idempotency settings, {tool name: settings}, without malformed entries; {} for none."""
+    tools = answer.get("idempotency_tools")
+    if not isinstance(tools, dict):
+        return {}
+    return {name: dict(settings) for name, settings in tools.items()
+            if isinstance(name, str) and isinstance(settings, dict)}
+
+
 def _handle_status(status: str, agent_id: str) -> None:
     if status == "hard_block":
         logger.error(
@@ -236,7 +284,8 @@ def _fetch_status(api_key: str, base_url: str, status_url: str, agent_id: str) -
     ident = fail_mode.identity(api_key, base_url)
     started_at = fail_mode._now()
     try:
-        response = _http_session.get(status_url, headers={"Authorization": f"Bearer {api_key}"}, timeout=5)
+        headers = {"Authorization": f"Bearer {api_key}", CAPS_HEADER: CAPS}
+        response = _http_session.get(status_url, headers=headers, timeout=5)
     except Exception as exc:
         return _unanswered(ident, started_at, f"error: {exc}")
     if response.status_code in fail_mode.REJECT_STATUSES:
@@ -257,7 +306,8 @@ def _fetch_status(api_key: str, base_url: str, status_url: str, agent_id: str) -
 
     status = answer["status"]
     policy_id = answer.get("policy_id")
-    _status_cache.set(_status_key(api_key, status_url), status, policy_id, sent_at=started_at)
+    _status_cache.set(_status_key(api_key, status_url), status, policy_id, sent_at=started_at,
+                      idempotency_tools=_idempotency_tools(answer))
     if status in ("soft_block", "hard_block") and policy_id:
         _record_block_async(_block_url(base_url, agent_id), api_key, agent_id, status, policy_id)
     return "ok", answer
@@ -287,7 +337,9 @@ def _resolve_status_target(
     return api_key, base_url, status_url, key, ident
 
 
-def _cached_status(key: Tuple[str, str], ident: fail_mode.Identity) -> Optional[Tuple[str, Optional[str]]]:
+def _cached_status(
+    key: Tuple[str, str], ident: fail_mode.Identity
+) -> Optional[Tuple[str, Optional[str], Dict[str, Dict]]]:
     _status_cache.ttl_seconds = gov_config.status_cache_ttl_seconds
     cached = _status_cache.get(key)
     if cached and fail_mode.rejected_since(ident, _status_cache.sent_at(key)):
@@ -304,6 +356,7 @@ def _apply_status_outcome(
     agent_id: str,
     ident: fail_mode.Identity,
     policy_fail_mode: Optional[str],
+    store_settings: bool = False,
 ) -> None:
     if outcome == "rejected":
         raise rejected_error(value)
@@ -319,6 +372,15 @@ def _apply_status_outcome(
             reasons=["policy_unavailable"],
         )
     _handle_status(value["status"], agent_id)
+    if store_settings:
+        runtime_config.store_idempotency_tools(_idempotency_tools(value))
+
+
+def _apply_cached_status(cached: Tuple[str, Optional[str], Dict[str, Dict]], agent_id: str, store_settings: bool) -> None:
+    # A cached status is not a new answer: it does not renew the fail mode.
+    _handle_status(cached[0], agent_id)
+    if store_settings:
+        runtime_config.store_idempotency_tools(cached[2])
 
 
 async def _await_shared_future(future: Future) -> Any:
@@ -362,7 +424,9 @@ def _submit_status_fetch(fn: Callable[..., Any], *args: Any) -> Future:
     return submit_off_loop(fn, *args)
 
 
-def check_agent_status(agent_id: str, *, policy_fail_mode: Optional[str] = None) -> None:
+def check_agent_status(
+    agent_id: str, *, policy_fail_mode: Optional[str] = None, _store_settings: bool = False
+) -> None:
     """
     Verify agent status with the Traccia platform before execution.
 
@@ -370,19 +434,21 @@ def check_agent_status(agent_id: str, *, policy_fail_mode: Optional[str] = None)
     no answer, the fail mode applies: *policy_fail_mode* (this run's override), else
     init's, else the customer's setting, else closed (block). A missing API key or
     endpoint raises GovernanceConfigError; use @observe for tracing only.
+
+    ``_store_settings`` (internal, @govern's own check) keeps the answer's idempotency settings for
+    the current run; any other call leaves them as they are.
     """
     api_key, base_url, status_url, key, ident = _resolve_status_target(agent_id)
     cached = _cached_status(key, ident)
     if cached:
-        # A cached status is not a new answer: it does not renew the fail mode.
-        _handle_status(cached[0], agent_id)
+        _apply_cached_status(cached, agent_id, _store_settings)
         return
 
     try:
         outcome, value = _inflight.run(key, lambda: _fetch_status(api_key, base_url, status_url, agent_id))
     except Exception as exc:  # pragma: no cover - _fetch_status does not raise
         outcome, value = "unavailable", f"error: {exc}"
-    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode)
+    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode, _store_settings)
 
 
 async def check_agent_status_async(
@@ -390,17 +456,18 @@ async def check_agent_status_async(
     *,
     policy_fail_mode: Optional[str] = None,
     credentials: Optional[Tuple[Optional[str], Optional[str]]] = None,
+    _store_settings: bool = False,
 ) -> None:
     """Async counterpart to check_agent_status().
 
     Cache hits return directly on the event loop without queuing a worker. Concurrent
     misses for the same key share one worker fetch without occupying extra workers.
+    The outcome is applied in the caller's context, so ``_store_settings`` reaches its run.
     """
     api_key, base_url, status_url, key, ident = _resolve_status_target(agent_id, credentials=credentials)
     cached = _cached_status(key, ident)
     if cached:
-        # A cached status is not a new answer: it does not renew the fail mode.
-        _handle_status(cached[0], agent_id)
+        _apply_cached_status(cached, agent_id, _store_settings)
         return
 
     future = _inflight.submit(
@@ -412,4 +479,4 @@ async def check_agent_status_async(
         outcome, value = await _await_shared_future(future)
     except Exception as exc:  # pragma: no cover - _fetch_status does not raise
         outcome, value = "unavailable", f"error: {exc}"
-    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode)
+    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode, _store_settings)
