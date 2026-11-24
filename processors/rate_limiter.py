@@ -56,8 +56,10 @@ class RateLimiter:
         self.enabled = max_spans_per_second is not None and max_spans_per_second > 0
         
         # Token bucket state
-        self._tokens: float = max_spans_per_second or 0
-        self._max_tokens: float = max_spans_per_second or 0
+        # The bucket holds at least one token, so a limit under one span per second still lets a
+        # span through once enough time has passed; the refill rate stays as configured.
+        self._max_tokens: float = max(1.0, float(max_spans_per_second)) if self.enabled else 0
+        self._tokens: float = self._max_tokens
         self._last_refill_time: float = time.time()
         self._lock = threading.Lock()
         
