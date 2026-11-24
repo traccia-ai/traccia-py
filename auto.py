@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import inspect
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Any
+from typing import Any, List, Optional, Tuple
 
 from traccia.exporter import ConsoleExporter, FileExporter, OTLPExporter
 from traccia.config import DEFAULT_OTLP_TRACE_ENDPOINT
@@ -40,6 +41,15 @@ _active_processor: Optional[BatchSpanProcessor] = None
 _init_method: Optional[str] = None  # Track how SDK was initialized: "init" or "start_tracing"
 _auto_trace_context: Optional[Any] = None  # Context for auto-started trace
 _auto_trace_name: str = "root"  # Default name for auto-started trace
+# Processors start_tracing() registered, as (provider, processor); stop_tracing() removes them
+# so a later start_tracing() does not run them a second time (TRC-298).
+_init_processors: List[Tuple[TracerProvider, Any]] = []
+# Export processors start_tracing() put straight on the OTel provider (OTLP). Only these, not the
+# caller's own processors, are shut down by stop_tracing().
+_init_export_processors: List[Any] = []
+# The provider's resource before the first start_tracing(), as (provider, OTel attributes, resource
+# dict). Each start builds on it, so a setting a later run omits does not carry over.
+_resource_before_init: Optional[Tuple[TracerProvider, dict, dict]] = None
 
 
 def _configure_governance(config: dict, config_file: Optional[str]) -> None:
@@ -353,6 +363,22 @@ class trace:
         return False  # Don't suppress exceptions
 
 
+def _undo_failed_start(start):
+    """A start_tracing() that raises shuts down what it started, such as a batch worker thread."""
+
+    @functools.wraps(start)
+    def wrapper(*args, **kwargs):
+        try:
+            return start(*args, **kwargs)
+        except BaseException:
+            if not _started:
+                _abort_start()
+            raise
+
+    return wrapper
+
+
+@_undo_failed_start
 def start_tracing(
     *,
     api_key: Optional[str] = None,
@@ -422,6 +448,9 @@ def start_tracing(
                 "Use stop_tracing() first if you need to re-initialize."
             )
         return _get_provider()
+
+    # Left behind only by a start_tracing() that raised partway through.
+    _remove_init_processors()
 
     if load_env:
         sdk_config.load_dotenv()
@@ -544,7 +573,16 @@ def start_tracing(
     if runtime_config.get_debug():
         resource_attrs["trace.debug"] = True
     
+    global _resource_before_init
+    if _resource_before_init is None or _resource_before_init[0] is not provider:
+        _resource_before_init = (
+            provider, dict(provider._otel_provider.resource.attributes or {}), dict(provider.resource)
+        )
+    _, base_otel_attrs, base_resource = _resource_before_init
+
     # Update provider resource dict for exporter compatibility
+    provider.resource.clear()
+    provider.resource.update(base_resource)
     if resource_attrs:
         provider.resource.update(resource_attrs)
     
@@ -554,8 +592,7 @@ def start_tracing(
         from opentelemetry.sdk.resources import Resource as OTelResource
         from opentelemetry.sdk.trace import TracerProvider as OTelTracerProvider
         # Merge with existing resource attributes
-        existing_resource = provider._otel_provider.resource
-        existing_attrs = dict(existing_resource.attributes) if existing_resource.attributes else {}
+        existing_attrs = dict(base_otel_attrs)
         existing_attrs.update(resource_attrs)
         # Create new resource with merged attributes
         new_resource = OTelResource.create(existing_attrs)
@@ -606,7 +643,7 @@ def start_tracing(
 
     # Ordering matters: enrich spans before batching/export.
     if enable_token_counting:
-        provider.add_span_processor(TokenCountingProcessor())
+        _add_init_processor(provider, TokenCountingProcessor())
     cost_processor = None
     if enable_costs:
         pricing_table, pricing_source, pricing_generated_at = pricing_config.load_pricing_with_source(pricing_override)
@@ -616,7 +653,7 @@ def start_tracing(
             pricing_generated_at=pricing_generated_at,
             pricing_source_ref=pricing_config.active_source_ref(),
         )
-        provider.add_span_processor(cost_processor)
+        _add_init_processor(provider, cost_processor)
         # Initialise the process-level resolver so other paths (e.g. the OpenAI
         # Agents integration metric recorder) use the same pricing table.
         try:
@@ -625,7 +662,8 @@ def start_tracing(
         except Exception:
             pass
     # Agent enrichment: use init-time identity as default so span-level overrides win over resource/defaults.
-    provider.add_span_processor(
+    _add_init_processor(
+        provider,
         AgentEnrichmentProcessor(
             agent_config_path=os.getenv("AGENT_DASHBOARD_AGENT_CONFIG"),
             default_agent_id=runtime_config.get_agent_id(),
@@ -646,7 +684,8 @@ def start_tracing(
     try:
         from traccia.processors.guardrail_detector import GuardrailDetectorProcessor
 
-        provider.add_span_processor(
+        _add_init_processor(
+            provider,
             GuardrailDetectorProcessor(heuristics_enabled=_gr_heur)
         )
     except Exception as _gr_exc:
@@ -674,7 +713,8 @@ def start_tracing(
     try:
         from traccia.processors.governance_enrichment import GovernanceEnrichmentProcessor
 
-        provider.add_span_processor(
+        _add_init_processor(
+            provider,
             GovernanceEnrichmentProcessor(eu_risk_tier=_eu_tier, hipaa_enabled=_hipaa_enabled)
         )
     except Exception as _gov_exc:
@@ -696,7 +736,7 @@ def start_tracing(
         try:
             from traccia.processors.redaction_processor import RedactionSpanProcessor
 
-            provider.add_span_processor(RedactionSpanProcessor())
+            _add_init_processor(provider, RedactionSpanProcessor())
         except Exception as _red_exc:
             import logging
 
@@ -707,7 +747,7 @@ def start_tracing(
 
     # Log after enrichment and redaction so span logs never contain unredacted values.
     if enable_span_logging:
-        provider.add_span_processor(LoggingSpanProcessor())
+        _add_init_processor(provider, LoggingSpanProcessor())
 
     # For OTLP exporter, use OTel's BatchSpanProcessor directly
     # For non-OTLP exporters (console/file), use our custom BatchSpanProcessor
@@ -740,8 +780,10 @@ def start_tracing(
                 max_block_ms=max_block_ms,
             )
             provider._otel_provider.add_span_processor(rate_limited_processor)
+            _init_export_processors.append(rate_limited_processor)
         else:
             provider._otel_provider.add_span_processor(otel_processor)
+            _init_export_processors.append(otel_processor)
         _active_processor = None  # OTel handles this
     else:
         # Use our custom BatchSpanProcessor for non-OTLP exporters
@@ -761,10 +803,10 @@ def start_tracing(
                 max_spans_per_second=max_spans_per_second,
                 max_block_ms=max_block_ms,
             )
-            provider.add_span_processor(rate_limited_processor)
+            _add_init_processor(provider, rate_limited_processor)
             _active_processor = rate_limited_processor
         else:
-            provider.add_span_processor(processor)
+            _add_init_processor(provider, processor)
             _active_processor = processor
 
     if _active_processor:
@@ -891,12 +933,50 @@ def stop_tracing(flush_timeout: Optional[float] = None) -> None:
             _active_processor.shutdown(timeout=flush_timeout)
         else:
             _active_processor.shutdown()
-    provider.shutdown()
+    # Flush everything, then shut down only what start_tracing() added. A processor the caller
+    # registered keeps running, so it still exports after a later start_tracing().
+    try:
+        provider.force_flush(timeout=flush_timeout or None)
+    except Exception:
+        pass
+    _shutdown_init_processors(skip=_active_processor)
     _flush_and_shutdown_metrics(flush_timeout)
     client_config.clear_client_config()
     _started = False
     _init_method = None
     _metrics_shutdown = True  # ensure flag set even if _flush_and_shutdown_metrics skipped
+
+
+def _add_init_processor(provider: TracerProvider, processor: Any) -> None:
+    provider.add_span_processor(processor)
+    _init_processors.append((provider, processor))
+
+
+def _remove_init_processors() -> None:
+    while _init_processors:
+        provider, processor = _init_processors.pop()
+        provider.remove_span_processor(processor)
+
+
+def _shutdown_init_processors(skip: Any = None) -> None:
+    """Shut down and remove the processors start_tracing() added (``skip`` is already shut down)."""
+    owned = [processor for _provider, processor in _init_processors] + _init_export_processors
+    _init_export_processors.clear()
+    _remove_init_processors()
+    for processor in owned:
+        if processor is skip:
+            continue
+        try:
+            processor.shutdown()
+        except Exception:
+            pass
+
+
+def _abort_start() -> None:
+    global _active_processor
+    _stop_pricing_refresh()
+    _shutdown_init_processors()
+    _active_processor = None
 
 
 def _register_shutdown(provider: TracerProvider, processor: Optional[BatchSpanProcessor]) -> None:
