@@ -260,3 +260,132 @@ def test_unsupported_httpx_is_reported_and_warned(caplog, monkeypatch):
     outbound_http.patch_outbound_http()
     assert not caplog.records
     monkeypatch.setitem(outbound_http._status, "httpx", "patched")
+
+
+# --- request_fingerprint: binds an approval to the exact request ------------------------
+
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+import json  # noqa: E402
+
+
+class _Inputs(_Checks):
+    """Records the whole check payload."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.payloads = []
+
+    def __call__(self, *, action, context=None, resource=None):
+        self.payloads.append({"action": action, "context": context})
+        return super().__call__(action=action, context=context, resource=resource)
+
+
+def _fingerprint(method, url, body):
+    with patch("traccia.governance.pep.check_policy", checks := _Inputs()), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA), _governed():
+        outbound_http.check_request(method, url, outbound_http.body_digest(body))
+    return checks.payloads[0]["context"]["input"].get("request_fingerprint")
+
+
+def test_fingerprint_is_the_keyed_hash_of_method_url_and_body():
+    body_hash = hashlib.sha256(b'{"a":1}').hexdigest()
+    expected = hmac.new(
+        b"key", f"POST\nhttps://api.prod.example.com/admin?token=abc\n{body_hash}".encode(), hashlib.sha256
+    ).hexdigest()
+    assert _fingerprint("post", "https://bob:pw@api.prod.example.com/admin?token=abc#frag", b'{"a":1}') == expected
+
+
+def test_same_request_same_fingerprint_and_any_change_another():
+    base = _fingerprint("POST", "https://api.prod.example.com/admin?id=1", b"x")
+    assert base == _fingerprint("POST", "https://api.prod.example.com/admin?id=1", b"x")
+    assert base == _fingerprint("POST", "https://api.prod.example.com/admin?id=1#other-fragment", b"x")
+    assert base != _fingerprint("POST", "https://api.prod.example.com/admin?id=2", b"x")  # query
+    assert base != _fingerprint("POST", "https://api.prod.example.com/admin?id=1", b"y")  # body
+    assert base != _fingerprint("PUT", "https://api.prod.example.com/admin?id=1", b"x")  # method
+    assert base != _fingerprint("POST", "https://api.prod.example.com/admin?id=1", None)  # no body
+
+
+def test_body_digest():
+    assert outbound_http.body_digest(None) == "none"
+    assert outbound_http.body_digest(b"") == "none"
+    assert outbound_http.body_digest("é") == hashlib.sha256("é".encode()).hexdigest()
+    assert outbound_http.body_digest(iter([b"a"])) == "unhashed"
+
+
+def test_the_payload_carries_no_query_or_credentials_besides_the_fingerprint():
+    checks = _Inputs()
+    with patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA), _governed():
+        outbound_http.check_request("post", "https://bob:pw@api.prod.example.com/admin?token=s3cr3t#x", "none")
+    [payload] = checks.payloads
+    assert set(payload["context"]["input"]) == {"url", "method", "request_fingerprint"}
+    text = json.dumps(payload)
+    for secret in ("s3cr3t", "token", "bob", "pw@"):
+        assert secret not in text
+
+
+def test_no_api_key_no_fingerprint():
+    checks = _Inputs()
+    with patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=(None, "https://app.traccia.ai/v2/traces")), \
+            _governed():
+        outbound_http.check_request("get", "https://api.prod.example.com/admin", "none")
+    assert "request_fingerprint" not in checks.payloads[0]["context"]["input"]
+
+
+def test_requests_fingerprints_the_body_it_sends():
+    requests = pytest.importorskip("requests")
+    from requests.adapters import BaseAdapter
+
+    class Ok(BaseAdapter):
+        def send(self, request, **kwargs):
+            response = requests.Response()
+            response.status_code, response._content, response.url = 200, b"ok", request.url
+            return response
+
+        def close(self):
+            pass
+
+    checks = _Inputs()
+    with _governed(), patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        session = requests.Session()
+        session.mount("https://", Ok())
+        session.post("https://api.example.com/x?q=1", data=b"payload")
+    expected = outbound_http.request_fingerprint(
+        "POST", "https://api.example.com/x?q=1", hashlib.sha256(b"payload").hexdigest(), "key"
+    )
+    assert checks.payloads[0]["context"]["input"]["request_fingerprint"] == expected
+
+
+def test_httpx_fingerprints_each_hop_and_leaves_a_stream_unread():
+    httpx = pytest.importorskip("httpx")
+    transport, sent = _httpx_transport(httpx, {"https://safe.example.com/start": "https://safe.example.com/next"})
+    checks = _Inputs()
+    with _governed(), patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        with httpx.Client(transport=transport, follow_redirects=True) as client:
+            client.get("https://safe.example.com/start")
+            client.post("https://safe.example.com/upload", content=(chunk for chunk in [b"a", b"b"]))
+    prints = [p["context"]["input"]["request_fingerprint"] for p in checks.payloads]
+    assert prints[0] == outbound_http.request_fingerprint("GET", "https://safe.example.com/start", "none", "key")
+    assert prints[1] == outbound_http.request_fingerprint("GET", "https://safe.example.com/next", "none", "key")
+    # A generator body cannot be hashed without consuming it: it is marked, and still sent.
+    assert prints[2] == outbound_http.request_fingerprint("POST", "https://safe.example.com/upload", "unhashed", "key")
+    assert sent[-1] == "https://safe.example.com/upload"
+
+
+def test_httpx_fingerprints_a_known_body():
+    httpx = pytest.importorskip("httpx")
+    transport, _sent = _httpx_transport(httpx, {})
+    checks = _Inputs()
+    with _governed(), patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        with httpx.Client(transport=transport) as client:
+            client.post("https://safe.example.com/x", json={"a": 1})
+    body = json.dumps({"a": 1}, separators=(",", ":")).encode()
+    fp = checks.payloads[0]["context"]["input"]["request_fingerprint"]
+    candidates = {outbound_http.request_fingerprint("POST", "https://safe.example.com/x", hashlib.sha256(b).hexdigest(), "key")
+                  for b in (body, json.dumps({"a": 1}).encode())}
+    assert fp in candidates

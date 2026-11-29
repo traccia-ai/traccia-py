@@ -16,6 +16,13 @@ Only the destination is sent for the check: scheme, host, port and path. User
 names, passwords, query strings and fragments never leave the process, since they
 can carry credentials (signed URLs, tokens).
 
+With the destination goes ``request_fingerprint``: an HMAC-SHA256, keyed with the
+SDK's API key, of the method, the full URL (query included, user info and fragment
+removed) and a SHA-256 of the body. It is opaque to Traccia and binds an approval to
+the exact request a person approved: the same destination with another query or
+body is another request. The body hash is ``none`` without a body and ``unhashed``
+when the body is a stream that cannot be read without consuming it.
+
 ``patch_status()`` reports which clients are actually checked. When outbound checks
 are on but an installed client could not be patched (an unsupported httpx version),
 a warning is logged once, and that client's requests are not checked.
@@ -29,10 +36,12 @@ policy fail mode applies, as for every other check.
 from __future__ import annotations
 
 import contextvars
+import hashlib
+import hmac
 import logging
 import os
 from typing import Any, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from traccia import runtime_config
 
@@ -45,6 +54,9 @@ _patched = {"requests": False, "httpx": False}
 # Per client: "patched", "not_installed" or "unsupported".
 _status = {"requests": "not_installed", "httpx": "not_installed"}
 _warned: set = set()
+# Body of a request that is not known (not passed by the caller).
+UNHASHED = "unhashed"
+NO_BODY = "none"
 
 
 def enabled() -> bool:
@@ -102,29 +114,88 @@ def sanitize_destination(url: str) -> str:
     return out + (parts.path or "")
 
 
-def check_request(method: str, url: str) -> None:
+def body_digest(body: Any) -> str:
+    """SHA-256 hex of a request body's exact bytes, ``none`` without one, ``unhashed`` when unknown."""
+    if body is None or body == b"" or body == "":
+        return NO_BODY
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        return hashlib.sha256(bytes(body)).hexdigest()
+    return UNHASHED  # a file, generator or stream: reading it would consume it
+
+
+def _url_without_fragment(url: str) -> str:
+    """The full URL with its query, without user info or fragment."""
+    parts = urlsplit(url)
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+
+
+def request_fingerprint(method: str, url: str, body_hash: str, api_key: Optional[str]) -> Optional[str]:
+    """Opaque identity of one request, keyed with the API key. None without a key."""
+    if not api_key:
+        return None
+    message = "\n".join((str(method or "GET").upper(), _url_without_fragment(url), body_hash))
+    return hmac.new(api_key.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _api_key() -> Optional[str]:
+    try:
+        from traccia import client_config
+
+        key, _endpoint = client_config.resolve_credentials()
+        return key or None
+    except Exception:
+        return None
+
+
+def check_request(method: str, url: str, body_hash: str = UNHASHED) -> None:
     """Check one outbound request (one hop). Raises when the call must not be sent."""
     if not should_check(url):
         return
     from traccia.governance.pep import check_policy
 
+    verb = str(method or "GET").upper()
+    request_input = {"url": sanitize_destination(url), "method": verb}
+    fingerprint = request_fingerprint(verb, url, body_hash, _api_key())
+    if fingerprint:
+        request_input["request_fingerprint"] = fingerprint
     token = _checking.set(True)
     try:
         check_policy(
-            action={"type": "http_request", "name": "http_request", "method": str(method or "GET").upper()},
-            context={"input": {"url": sanitize_destination(url), "method": str(method or "GET").upper()}},
+            action={"type": "http_request", "name": "http_request", "method": verb},
+            context={"input": request_input},
         )
     finally:
         _checking.reset(token)
 
 
-async def check_request_async(method: str, url: str) -> None:
+async def check_request_async(method: str, url: str, body_hash: str = UNHASHED) -> None:
     if not should_check(url):
         return
     import asyncio
 
     ctx = contextvars.copy_context()
-    await asyncio.get_running_loop().run_in_executor(None, ctx.run, check_request, method, url)
+    await asyncio.get_running_loop().run_in_executor(None, ctx.run, check_request, method, url, body_hash)
+
+
+def _httpx_body_hash(request: Any) -> str:
+    try:
+        return body_digest(request.content)  # raises RequestNotRead for an unread stream
+    except Exception:
+        pass
+    stream = getattr(request, "stream", None)
+    if stream is None:
+        return NO_BODY
+    try:
+        import httpx
+
+        if isinstance(stream, httpx.ByteStream):  # in-memory bytes (a redirect hop): safe to re-read
+            return body_digest(b"".join(stream))
+    except Exception:
+        pass
+    return UNHASHED
 
 
 def _patch_requests() -> bool:
@@ -142,7 +213,9 @@ def _patch_requests() -> bool:
         return True
 
     def send(self: Any, request: Any, **kwargs: Any):
-        check_request(getattr(request, "method", "GET"), str(getattr(request, "url", "")))
+        check_request(
+            getattr(request, "method", "GET"), str(getattr(request, "url", "")), body_digest(getattr(request, "body", None))
+        )
         return original(self, request, **kwargs)
 
     send._traccia_outbound = True  # type: ignore[attr-defined]
@@ -167,14 +240,14 @@ def _patch_httpx() -> bool:
         return False
     if not getattr(sync_original, "_traccia_outbound", False):
         def send_single(self: Any, request: Any, *args: Any, **kwargs: Any):
-            check_request(request.method, str(request.url))
+            check_request(request.method, str(request.url), _httpx_body_hash(request))
             return sync_original(self, request, *args, **kwargs)
 
         send_single._traccia_outbound = True  # type: ignore[attr-defined]
         httpx.Client._send_single_request = send_single
     if not getattr(async_original, "_traccia_outbound", False):
         async def send_single_async(self: Any, request: Any, *args: Any, **kwargs: Any):
-            await check_request_async(request.method, str(request.url))
+            await check_request_async(request.method, str(request.url), _httpx_body_hash(request))
             return await async_original(self, request, *args, **kwargs)
 
         send_single_async._traccia_outbound = True  # type: ignore[attr-defined]
