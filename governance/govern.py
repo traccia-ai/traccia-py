@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 from traccia import observe, runtime_config
 from traccia.governance import fail_mode
 from traccia.governance.evidence import governed_run
+from traccia.governance.pep import run_off_loop
 from traccia.governance.policy import GovernanceConfigError, check_agent_status
 
 logger = logging.getLogger("traccia.governance")
@@ -106,7 +107,7 @@ def govern(
 
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
-            _enforce_or_warn()
+            await run_off_loop(_enforce_or_warn)
             with runtime_config.run_identity(**_run_kwargs()), governed_run():
                 return await observed_func(*args, **kwargs)
 
