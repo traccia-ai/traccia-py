@@ -32,6 +32,34 @@ def test_evaluate_empty_raises():
         evaluate("x", data=[], task=lambda inp: "y", persist=False, progress=False)
 
 
+def test_builtin_text_scorers_keep_unicode_strict_by_default():
+    # A model writes a curly apostrophe; the test expects the ASCII one.
+    assert run_builtin_scorer("contains", output="We don\u2019t offer that.", expected="don't")["passed"] is False
+    assert run_builtin_scorer("exact_match", output="4\u202fpm", expected="4 pm")["passed"] is False
+
+
+def test_builtin_text_scorers_normalize_unicode():
+    cfg = {"normalize_unicode": True}
+    # Curly apostrophe and quotes
+    assert run_builtin_scorer("contains", output="We don\u2019t offer a manicure.", expected="don't", config=cfg)["passed"]
+    assert run_builtin_scorer("contains", output="Say \u201cyes\u201d to book.", expected='"yes"', config=cfg)["passed"]
+    # Narrow no-break space (U+202F) and no-break space (U+00A0), as in "4 pm" written by a model
+    assert run_builtin_scorer("contains", output="Free at 4\u202fpm or 5\u00a0pm.", expected="4 pm", config=cfg)["passed"]
+    assert run_builtin_scorer("exact_match", output="4\u202fpm", expected="4 pm", config=cfg)["passed"]
+    # Full-width characters fold to ASCII
+    assert run_builtin_scorer("exact_match", output="\uff2f\uff2b", expected="OK", config=cfg)["passed"]
+    # Expected text can contain the look-alikes too
+    assert run_builtin_scorer("contains", output="don't", expected="don\u2019t", config=cfg)["passed"]
+    # A real difference still fails
+    assert run_builtin_scorer("contains", output="We do offer it.", expected="don't", config=cfg)["passed"] is False
+
+
+def test_builtin_normalize_unicode_respects_case_sensitive():
+    cfg = {"normalize_unicode": True, "case_sensitive": True}
+    assert run_builtin_scorer("contains", output="Don\u2019t", expected="don't", config=cfg)["passed"] is False
+    assert run_builtin_scorer("contains", output="Don\u2019t", expected="Don't", config=cfg)["passed"]
+
+
 def test_builtin_stamps_type_and_scorer_name():
     scored = run_builtin_scorer("contains", output="hello world", expected="world")
     assert scored["type"] == "contains"
