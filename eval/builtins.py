@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Callable, Dict, Optional
+import unicodedata
+from typing import Any, Callable, Dict, Optional, Tuple
 
 BUILTIN_SCORERS = frozenset({"exact_match", "contains", "json_valid"})
 
@@ -24,14 +25,59 @@ def _normalize_text(value: Any) -> str:
     return str(value).strip()
 
 
+# Characters models often write where a test author types the ASCII one. They look the same
+# but don't compare equal: "don\u2019t" vs "don't", "\u201cyes\u201d" vs '"yes"'.
+_QUOTE_LOOKALIKES = str.maketrans(
+    {
+        "\u2018": "'",  # left single quotation mark
+        "\u2019": "'",  # right single quotation mark (curly apostrophe)
+        "\u201a": "'",  # single low-9 quotation mark
+        "\u201b": "'",  # single high-reversed-9 quotation mark
+        "\u2032": "'",  # prime
+        "\u201c": '"',  # left double quotation mark
+        "\u201d": '"',  # right double quotation mark
+        "\u201e": '"',  # double low-9 quotation mark
+        "\u201f": '"',  # double high-reversed-9 quotation mark
+        "\u2033": '"',  # double prime
+    }
+)
+
+
+def _fold_unicode(text: str) -> str:
+    """Make text that only differs in look-alike characters compare equal.
+
+    NFKC turns compatibility characters into their plain form: no-break, narrow
+    no-break and other fixed-width spaces become a normal space, full-width letters
+    become ASCII, and ligatures are split. Curly quotes and primes are not changed by
+    NFKC, so they are mapped to ASCII quotes.
+    """
+    return unicodedata.normalize("NFKC", text).translate(_QUOTE_LOOKALIKES)
+
+
+def _prepare_pair(
+    output: Any, expected: Any, config: Optional[Dict[str, Any]]
+) -> Tuple[str, str]:
+    """Normalize output and expected the same way for the text-matching scorers.
+
+    ``config`` keys:
+      - ``case_sensitive`` (default False): compare case as written.
+      - ``normalize_unicode`` (default False): fold look-alike characters first
+        (see :func:`_fold_unicode`).
+    """
+    cfg = config or {}
+    a = _normalize_text(output)
+    e = _normalize_text(expected)
+    if cfg.get("normalize_unicode", False):
+        a, e = _fold_unicode(a), _fold_unicode(e)
+    if not cfg.get("case_sensitive", False):
+        a, e = a.lower(), e.lower()
+    return a, e
+
+
 def score_exact_match(*, output: Any, expected: Any, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if expected is None:
         return {"name": "exact_match", "passed": False, "reason": "missing_expected_output", "score": 0.0}
-    a = _normalize_text(output)
-    e = _normalize_text(expected)
-    case_sensitive = bool((config or {}).get("case_sensitive", False))
-    if not case_sensitive:
-        a, e = a.lower(), e.lower()
+    a, e = _prepare_pair(output, expected, config)
     passed = a == e
     return {
         "name": "exact_match",
@@ -44,11 +90,7 @@ def score_exact_match(*, output: Any, expected: Any, config: Optional[Dict[str, 
 def score_contains(*, output: Any, expected: Any, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if expected is None:
         return {"name": "contains", "passed": False, "reason": "missing_expected_output", "score": 0.0}
-    a = _normalize_text(output)
-    e = _normalize_text(expected)
-    case_sensitive = bool((config or {}).get("case_sensitive", False))
-    if not case_sensitive:
-        a, e = a.lower(), e.lower()
+    a, e = _prepare_pair(output, expected, config)
     if not e:
         return {"name": "contains", "passed": False, "reason": "empty_expected", "score": 0.0}
     passed = e in a
