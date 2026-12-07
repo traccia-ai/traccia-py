@@ -15,17 +15,37 @@ def _compute_cost(
     prompt_tokens: Optional[int],
     completion_tokens: Optional[int],
     vendor: str = "openai",
+    cache_read_tokens: int = 0,
 ) -> Optional[float]:
     """Cost of one call, priced like its span: with the vendor it sets as llm.vendor, from the
-    shared resolver's table (which includes pricing overrides)."""
+    shared resolver's table (which includes pricing overrides). *prompt_tokens* is the
+    uncached input; *cache_read_tokens* are priced at the model's cached input rate."""
     if not model or prompt_tokens is None or completion_tokens is None:
         return None
     try:
         from traccia.cost_resolver import get_resolver
         from traccia.processors.cost_engine import compute_cost as _compute
-        return _compute(model, prompt_tokens, completion_tokens, get_resolver().pricing_table, vendor=vendor)
+        return _compute(
+            model,
+            prompt_tokens,
+            completion_tokens,
+            get_resolver().pricing_table,
+            cache_read_tokens=cache_read_tokens,
+            vendor=vendor,
+        )
     except Exception:
         return None
+
+
+def _cached_prompt_tokens(usage: Any, details_field: str, prompt_tokens: Optional[int]) -> int:
+    """Cached input tokens from ``usage.<details_field>.cached_tokens``, which OpenAI counts
+    inside the prompt tokens. 0 when absent or not an int; never more than *prompt_tokens*."""
+    cached = _safe_get(usage, f"{details_field}.cached_tokens")
+    if not isinstance(cached, int) or isinstance(cached, bool) or cached <= 0:
+        return 0
+    if not isinstance(prompt_tokens, int) or isinstance(prompt_tokens, bool):
+        return 0
+    return min(cached, max(prompt_tokens, 0))
 
 
 def _record_llm_metrics(
@@ -206,6 +226,7 @@ def patch_openai() -> bool:
                     usage = getattr(resp, "usage", None) or (resp.get("usage") if isinstance(resp, dict) else None)
                     prompt_tokens_val = None
                     completion_tokens_val = None
+                    cached_tokens_val = 0
                     if usage:
                         span.set_attribute("llm.usage.source", "provider_usage")
                         for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -216,6 +237,16 @@ def patch_openai() -> bool:
                                     prompt_tokens_val = val
                                 elif k == "completion_tokens":
                                     completion_tokens_val = val
+                        # OpenAI counts cached input inside prompt_tokens. The span records the
+                        # uncached input as prompt tokens, as the cost processor and the platform
+                        # price them, and the cached input as cache_read_tokens at its own rate.
+                        cached_tokens_val = _cached_prompt_tokens(
+                            usage, "prompt_tokens_details", prompt_tokens_val
+                        )
+                        if cached_tokens_val:
+                            prompt_tokens_val -= cached_tokens_val
+                            span.set_attribute("llm.usage.prompt_tokens", prompt_tokens_val)
+                            span.set_attribute("llm.usage.cache_read_tokens", cached_tokens_val)
                         if "llm.usage.prompt_tokens" in span.attributes:
                             span.set_attribute("llm.usage.prompt_source", "provider_usage")
                         if "llm.usage.completion_tokens" in span.attributes:
@@ -232,11 +263,16 @@ def patch_openai() -> bool:
                     cost_val = _compute_cost(
                         resp_model or model,
                         prompt_tokens_val,
-                        completion_tokens_val
+                        completion_tokens_val,
+                        cache_read_tokens=cached_tokens_val,
                     )
                     _record_llm_metrics(
                         model=resp_model or model,
-                        prompt_tokens=prompt_tokens_val,
+                        prompt_tokens=(
+                            prompt_tokens_val + cached_tokens_val
+                            if prompt_tokens_val is not None
+                            else None
+                        ),
                         completion_tokens=completion_tokens_val,
                         duration=duration_val,
                         cost=cost_val
@@ -429,12 +465,19 @@ def patch_openai_responses() -> bool:
                     usage = getattr(resp, "usage", None) or _safe_get(resp, "usage")
                     input_tokens_val = None
                     output_tokens_val = None
+                    cached_tokens_val = 0
                     if usage:
                         span.set_attribute("llm.usage.source", "provider_usage")
                         input_tokens = getattr(usage, "input_tokens", None) or (usage.get("input_tokens") if isinstance(usage, dict) else None)
                         output_tokens = getattr(usage, "output_tokens", None) or (usage.get("output_tokens") if isinstance(usage, dict) else None)
                         total_tokens = getattr(usage, "total_tokens", None) or (usage.get("total_tokens") if isinstance(usage, dict) else None)
-                        
+
+                        # Cached input is part of input_tokens: record and price it separately.
+                        cached_tokens_val = _cached_prompt_tokens(usage, "input_tokens_details", input_tokens)
+                        if cached_tokens_val:
+                            input_tokens -= cached_tokens_val
+                            span.set_attribute("llm.usage.cache_read_tokens", cached_tokens_val)
+
                         if input_tokens is not None:
                             span.set_attribute("llm.usage.prompt_tokens", input_tokens)
                             span.set_attribute("llm.usage.input_tokens", input_tokens)
@@ -463,11 +506,16 @@ def patch_openai_responses() -> bool:
                     cost_val = _compute_cost(
                         resp_model or model,
                         input_tokens_val,
-                        output_tokens_val
+                        output_tokens_val,
+                        cache_read_tokens=cached_tokens_val,
                     )
                     _record_llm_metrics(
                         model=resp_model or model,
-                        prompt_tokens=input_tokens_val,
+                        prompt_tokens=(
+                            input_tokens_val + cached_tokens_val
+                            if input_tokens_val is not None
+                            else None
+                        ),
                         completion_tokens=output_tokens_val,
                         duration=duration_val,
                         cost=cost_val
