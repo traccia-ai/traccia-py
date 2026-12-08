@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import threading
 import time
 from concurrent.futures import Future
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -110,28 +111,43 @@ class _InFlightCoalescer:
         self._futures: Dict[Any, Future] = {}
         self._lock = threading.Lock()
 
-    def run(self, key: Any, fn):
+    def _acquire(self, key: Any) -> Tuple[Future, bool]:
         with self._lock:
             future = self._futures.get(key)
             if future is None:
                 future = Future()
                 self._futures[key] = future
-                leader = True
-            else:
-                leader = False
+                return future, True
+            return future, False
 
+    def _execute(self, key: Any, future: Future, fn: Callable[[], Any]) -> None:
+        try:
+            result = fn()
+            future.set_result(result)
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            with self._lock:
+                if self._futures.get(key) is future:
+                    self._futures.pop(key, None)
+
+    def run(self, key: Any, fn):
+        future, leader = self._acquire(key)
+        if leader:
+            self._execute(key, future, fn)
+        return future.result()
+
+    def submit(self, key: Any, fn: Callable[[], Any], submit_fn: Callable[..., Any]) -> Future:
+        future, leader = self._acquire(key)
         if leader:
             try:
-                result = fn()
-                future.set_result(result)
-            except Exception as exc:
+                submit_fn(self._execute, key, future, fn)
+            except BaseException as exc:
                 future.set_exception(exc)
-            finally:
                 with self._lock:
-                    self._futures.pop(key, None)
-            return future.result()
-
-        return future.result()
+                    if self._futures.get(key) is future:
+                        self._futures.pop(key, None)
+        return future
 
 
 _status_cache = AgentStatusCache()
@@ -247,16 +263,13 @@ def _fetch_status(api_key: str, base_url: str, status_url: str, agent_id: str) -
     return "ok", answer
 
 
-def check_agent_status(agent_id: str, *, policy_fail_mode: Optional[str] = None) -> None:
-    """
-    Verify agent status with the Traccia platform before execution.
-
-    A hard block raises AgentBlockedError, whatever the fail mode. When Traccia gives
-    no answer, the fail mode applies: *policy_fail_mode* (this run's override), else
-    init's, else the customer's setting, else closed (block). A missing API key or
-    endpoint raises GovernanceConfigError; use @observe for tracing only.
-    """
-    api_key, traces_endpoint = client_config.resolve_credentials()
+def _resolve_status_target(
+    agent_id: str,
+    credentials: Optional[Tuple[Optional[str], Optional[str]]] = None,
+) -> Tuple[str, str, str, Tuple[str, str], fail_mode.Identity]:
+    api_key, traces_endpoint = (
+        credentials if credentials is not None else client_config.resolve_credentials()
+    )
     if not api_key:
         raise GovernanceConfigError(
             "Traccia API key not found. @govern requires a Traccia platform account. "
@@ -271,23 +284,27 @@ def check_agent_status(agent_id: str, *, policy_fail_mode: Optional[str] = None)
     status_url = _status_url(base_url, agent_id)
     key = _status_key(api_key, status_url)
     ident = fail_mode.identity(api_key, base_url)
+    return api_key, base_url, status_url, key, ident
 
+
+def _cached_status(key: Tuple[str, str], ident: fail_mode.Identity) -> Optional[Tuple[str, Optional[str]]]:
     _status_cache.ttl_seconds = gov_config.status_cache_ttl_seconds
     cached = _status_cache.get(key)
     if cached and fail_mode.rejected_since(ident, _status_cache.sent_at(key)):
         # The key was rejected after this status was fetched, by any check for any
         # agent: it no longer holds. Ask again; a still-rejected key gets 401/403.
         _status_cache.drop(key)
-        cached = None
-    if cached:
-        # A cached status is not a new answer: it does not renew the fail mode.
-        _handle_status(cached[0], agent_id)
-        return
+        return None
+    return cached
 
-    try:
-        outcome, value = _inflight.run(key, lambda: _fetch_status(api_key, base_url, status_url, agent_id))
-    except Exception as exc:  # pragma: no cover - _fetch_status does not raise
-        outcome, value = "unavailable", f"error: {exc}"
+
+def _apply_status_outcome(
+    outcome: str,
+    value: Any,
+    agent_id: str,
+    ident: fail_mode.Identity,
+    policy_fail_mode: Optional[str],
+) -> None:
     if outcome == "rejected":
         raise rejected_error(value)
     if outcome == "unavailable":
@@ -302,3 +319,97 @@ def check_agent_status(agent_id: str, *, policy_fail_mode: Optional[str] = None)
             reasons=["policy_unavailable"],
         )
     _handle_status(value["status"], agent_id)
+
+
+async def _await_shared_future(future: Future) -> Any:
+    """Await a shared concurrent.futures.Future without cancelling it if one waiter cancels."""
+    if future.done():
+        return future.result()
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
+
+    def _resolve(done: Future) -> None:
+        if waiter.done():
+            return
+        try:
+            result = done.result()
+        except BaseException as exc:
+            def _set_exc(e: BaseException = exc) -> None:
+                if not waiter.done():
+                    waiter.set_exception(e)
+
+            try:
+                loop.call_soon_threadsafe(_set_exc)
+            except RuntimeError:
+                pass
+        else:
+            def _set_res(r: Any = result) -> None:
+                if not waiter.done():
+                    waiter.set_result(r)
+
+            try:
+                loop.call_soon_threadsafe(_set_res)
+            except RuntimeError:
+                pass
+
+    future.add_done_callback(_resolve)
+    return await waiter
+
+
+def _submit_status_fetch(fn: Callable[..., Any], *args: Any) -> Future:
+    from traccia.governance.pep import submit_off_loop
+
+    return submit_off_loop(fn, *args)
+
+
+def check_agent_status(agent_id: str, *, policy_fail_mode: Optional[str] = None) -> None:
+    """
+    Verify agent status with the Traccia platform before execution.
+
+    A hard block raises AgentBlockedError, whatever the fail mode. When Traccia gives
+    no answer, the fail mode applies: *policy_fail_mode* (this run's override), else
+    init's, else the customer's setting, else closed (block). A missing API key or
+    endpoint raises GovernanceConfigError; use @observe for tracing only.
+    """
+    api_key, base_url, status_url, key, ident = _resolve_status_target(agent_id)
+    cached = _cached_status(key, ident)
+    if cached:
+        # A cached status is not a new answer: it does not renew the fail mode.
+        _handle_status(cached[0], agent_id)
+        return
+
+    try:
+        outcome, value = _inflight.run(key, lambda: _fetch_status(api_key, base_url, status_url, agent_id))
+    except Exception as exc:  # pragma: no cover - _fetch_status does not raise
+        outcome, value = "unavailable", f"error: {exc}"
+    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode)
+
+
+async def check_agent_status_async(
+    agent_id: str,
+    *,
+    policy_fail_mode: Optional[str] = None,
+    credentials: Optional[Tuple[Optional[str], Optional[str]]] = None,
+) -> None:
+    """Async counterpart to check_agent_status().
+
+    Cache hits return directly on the event loop without queuing a worker. Concurrent
+    misses for the same key share one worker fetch without occupying extra workers.
+    """
+    api_key, base_url, status_url, key, ident = _resolve_status_target(agent_id, credentials=credentials)
+    cached = _cached_status(key, ident)
+    if cached:
+        # A cached status is not a new answer: it does not renew the fail mode.
+        _handle_status(cached[0], agent_id)
+        return
+
+    future = _inflight.submit(
+        key,
+        lambda: _fetch_status(api_key, base_url, status_url, agent_id),
+        _submit_status_fetch,
+    )
+    try:
+        outcome, value = await _await_shared_future(future)
+    except Exception as exc:  # pragma: no cover - _fetch_status does not raise
+        outcome, value = "unavailable", f"error: {exc}"
+    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode)
