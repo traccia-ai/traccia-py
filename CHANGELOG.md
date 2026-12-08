@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- A script traced without an `agent_id` is reported under its file name (`python refund_agent.py` reports as `refund_agent`; `python -m pkg.runner` as `runner`) instead of `__main__`. Before, `@observe` functions defined in the script you ran took their agent id from the module name, so every such script showed up as one agent, `__main__`. An explicit `agent_id` (in `init()`, `TRACCIA_AGENT_ID`, a run identity or a span attribute) still wins, and a REPL or notebook with no script file keeps `__main__`
+
 ## [0.1.36] - 2026-11-28
 
 ### Fixed
