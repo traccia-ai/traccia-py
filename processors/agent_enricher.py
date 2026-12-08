@@ -4,11 +4,31 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from typing import Any, Dict, Optional
 
 from traccia.processors.cost_engine import compute_cost
 from traccia.tracer.provider import SpanProcessor
 from traccia import runtime_config
+
+
+def _script_agent_id() -> Optional[str]:
+    """Name a script run after its file instead of ``__main__``.
+
+    ``@observe`` picks its tracer from ``func.__module__``, which is
+    ``"__main__"`` for any function defined in the script you ran. Without
+    this, every script traced without an explicit ``agent_id`` reports as the
+    same agent, ``__main__``. Returns ``None`` when there is no script file
+    (a REPL or a notebook).
+    """
+    main = sys.modules.get("__main__")
+    path = getattr(main, "__file__", None) or (sys.argv[0] if sys.argv and sys.argv[0] not in ("", "-c") else None)
+    if not path:
+        return None
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if stem == "__main__":  # python -m package: name it after the package
+        stem = os.path.basename(os.path.dirname(os.path.abspath(path)))
+    return stem or None
 
 
 def _load_agent_catalog(path: Optional[str]) -> Dict[str, Dict[str, Any]]:
@@ -96,6 +116,8 @@ class AgentEnrichmentProcessor(SpanProcessor):
         # Try using tracer instrumentation scope as a fallback id
         if not agent_id and getattr(span, "tracer", None) is not None:
             agent_id = getattr(span.tracer, "instrumentation_scope", None)
+            if agent_id == "__main__":
+                agent_id = _script_agent_id() or agent_id
         # If not found in attributes/env/scope, and only one agent exists in catalog, use it
         if not agent_id and self.single_agent_id:
             agent_id = self.single_agent_id
