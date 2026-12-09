@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- The `contains` and `exact_match` scorers take `normalize_unicode` in their config (default `False`). When it is set, the output and the expected text are NFKC-normalized and curly quotes and primes become ASCII quotes before they are compared. Models often write `don’t` with a curly apostrophe or `4 pm` with a narrow no-break space; without the option, an expected `don't` or `4 pm` is not found and a correct answer fails. `case_sensitive` still applies after it
+
 ## [0.1.36] - 2026-11-28
 
 ### Fixed
