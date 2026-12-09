@@ -114,6 +114,7 @@ class CostAnnotatingProcessor(SpanProcessor):
             completion = span.attributes.get("llm.usage.output_tokens")
         cache_read = span.attributes.get("llm.usage.cache_read_tokens") or 0
         cache_write = span.attributes.get("llm.usage.cache_write_tokens") or 0
+        cache_write_1h = span.attributes.get("llm.usage.cache_write_1h_tokens") or 0
 
         if not model or prompt is None or completion is None:
             return
@@ -125,6 +126,7 @@ class CostAnnotatingProcessor(SpanProcessor):
             pricing_table=self.pricing_table,
             cache_read_tokens=int(cache_read or 0),
             cache_write_tokens=int(cache_write or 0),
+            cache_write_1h_tokens=int(cache_write_1h or 0),
             vendor=span.attributes.get("llm.vendor"),
         )
         if detail is None:
