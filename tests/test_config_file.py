@@ -120,6 +120,17 @@ class TestConfigPriority(unittest.TestCase):
         finally:
             del os.environ["AGENT_DASHBOARD_API_KEY"]
     
+    def test_flat_metrics_overrides(self):
+        """Flat metrics overrides must be accepted like the other flat keys."""
+        for key, value in [
+            ("enable_metrics", False),
+            ("metrics_endpoint", "http://localhost:4318/v1/metrics"),
+            ("metrics_sample_rate", 0.25),
+        ]:
+            with self.subTest(key=key):
+                merged = config.load_config_with_priority(overrides={key: value})
+                self.assertEqual(merged[key], value)
+
     def test_env_override_config_file(self):
         """Test that environment variables override config file."""
         with tempfile.NamedTemporaryFile(mode='w', suffix='.toml', delete=False) as f:
