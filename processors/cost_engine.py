@@ -171,13 +171,18 @@ def compute_cost_detail(
     pricing_table: Optional[Dict[str, Dict[str, Any]]] = None,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     vendor: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Price uncached input, cache read, cache write, and output.
 
     ``cached_prompt`` and ``cache_write`` come from the LiteLLM snapshot.
     When a cache rate is missing, that portion uses the input rate and
-    ``cache_fallback`` is true. *vendor* (the span's ``llm.vendor``) prefers that
+    ``cache_fallback`` is true. ``cache_write_1h_tokens`` is the part of
+    ``cache_write_tokens`` written with a one-hour TTL, which providers price
+    above the default write (Anthropic: 2x input vs 1.25x); it is priced at the
+    model's ``cache_write_1h`` rate when the table has one, else at twice the
+    input rate. *vendor* (the span's ``llm.vendor``) prefers that
     provider's own price when several pricing keys fit the model name.
 
     The result also names the matched key (``model_key``), how it matched
@@ -191,18 +196,24 @@ def compute_cost_detail(
     cost = (prompt_tokens / 1_000.0) * price.get("prompt", 0.0)
     cost += (completion_tokens / 1_000.0) * price.get("completion", 0.0)
     cache_fallback = False
+    cache_write_1h = min(max(cache_write_1h_tokens, 0), cache_write_tokens)
     if cache_read_tokens:
         rate = price.get("cached_prompt")
         if rate is None:
             rate = price.get("prompt", 0.0)
             cache_fallback = True
         cost += (cache_read_tokens / 1_000.0) * float(rate)
-    if cache_write_tokens:
+    if cache_write_tokens - cache_write_1h:
         rate = price.get("cache_write")
         if rate is None:
             rate = price.get("prompt", 0.0)
             cache_fallback = True
-        cost += (cache_write_tokens / 1_000.0) * float(rate)
+        cost += ((cache_write_tokens - cache_write_1h) / 1_000.0) * float(rate)
+    if cache_write_1h:
+        rate = price.get("cache_write_1h")
+        if rate is None:
+            rate = 2.0 * price.get("prompt", 0.0)
+        cost += (cache_write_1h / 1_000.0) * float(rate)
     return {
         "cost": round(cost, 6),
         "cache_fallback": cache_fallback,
@@ -219,6 +230,7 @@ def compute_cost(
     pricing_table: Optional[Dict[str, Dict[str, Any]]] = None,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     vendor: Optional[str] = None,
 ) -> Optional[float]:
     """
@@ -231,6 +243,7 @@ def compute_cost(
         pricing_table: Optional pricing table to use; defaults to BUNDLED_PRICING.
         cache_read_tokens: Tokens served from cache.
         cache_write_tokens: Tokens written to cache.
+        cache_write_1h_tokens: Part of ``cache_write_tokens`` written with a one-hour TTL.
         vendor: The span's ``llm.vendor``; prefers that provider's own price.
 
     Returns:
@@ -244,6 +257,7 @@ def compute_cost(
         pricing_table=pricing_table,
         cache_read_tokens=cache_read_tokens,
         cache_write_tokens=cache_write_tokens,
+        cache_write_1h_tokens=cache_write_1h_tokens,
         vendor=vendor,
     )
     if detail is None:

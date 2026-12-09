@@ -21,6 +21,7 @@ COST_FIELDS = frozenset(
         "prompt",
         "completion",
         "cache_write",
+        "cache_write_1h",
         "cached_prompt",
         "input_audio",
         "output_audio",

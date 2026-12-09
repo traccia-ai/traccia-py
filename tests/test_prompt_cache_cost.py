@@ -34,6 +34,7 @@ TABLE = {
         "completion": 0.075,
         "cached_prompt": 0.0015,
         "cache_write": 0.01875,
+        "cache_write_1h": 0.03,
         "_provider": "anthropic",
     },
 }
@@ -138,6 +139,97 @@ def test_anthropic_without_cache_tokens_is_unchanged(cache_read, cache_write):
     assert "llm.usage.cache_read_tokens" not in span.attributes
     assert "llm.usage.cache_write_tokens" not in span.attributes
     assert settles == [{"actual_usd": pytest.approx(20 * 0.015 / 1000 + 5 * 0.075 / 1000)}]
+
+
+def test_anthropic_one_hour_cache_writes_are_priced_at_their_own_rate():
+    span, settles = _record_anthropic(
+        _anthropic_response(
+            input_tokens=20,
+            output_tokens=5,
+            cache_creation_input_tokens=1_000,
+            cache_creation=types.SimpleNamespace(
+                ephemeral_5m_input_tokens=600, ephemeral_1h_input_tokens=400
+            ),
+        )
+    )
+
+    assert span.attributes["llm.usage.cache_write_tokens"] == 1_000
+    assert span.attributes["llm.usage.cache_write_1h_tokens"] == 400
+    expected = (
+        20 * 0.015 / 1000
+        + 5 * 0.075 / 1000
+        + 600 * 0.01875 / 1000
+        + 400 * 0.03 / 1000
+    )
+    assert settles == [{"actual_usd": pytest.approx(expected)}]
+
+
+def test_anthropic_one_hour_cache_writes_fall_back_to_twice_the_input_rate(monkeypatch):
+    table = {
+        "claude-opus-4-1": {
+            k: v for k, v in TABLE["claude-opus-4-1"].items() if k != "cache_write_1h"
+        }
+    }
+    monkeypatch.setattr(
+        cost_resolver, "get_resolver", lambda: types.SimpleNamespace(pricing_table=table)
+    )
+    span, settles = _record_anthropic(
+        _anthropic_response(
+            input_tokens=20,
+            output_tokens=5,
+            cache_creation_input_tokens=1_000,
+            cache_creation=types.SimpleNamespace(
+                ephemeral_5m_input_tokens=600, ephemeral_1h_input_tokens=400
+            ),
+        )
+    )
+
+    expected = (
+        20 * 0.015 / 1000
+        + 5 * 0.075 / 1000
+        + 600 * 0.01875 / 1000
+        + 400 * 2 * 0.015 / 1000
+    )
+    assert settles == [{"actual_usd": pytest.approx(expected)}]
+
+
+def test_anthropic_input_metric_counts_cached_tokens(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(anthropic_mod, "_record_llm_metrics", lambda **kw: seen.update(kw))
+    _record_anthropic(
+        _anthropic_response(
+            input_tokens=20,
+            output_tokens=5,
+            cache_read_input_tokens=50_000,
+            cache_creation_input_tokens=1_000,
+        )
+    )
+
+    assert seen["input_tokens"] == 51_020
+    assert seen["output_tokens"] == 5
+
+
+def test_cost_processor_prices_one_hour_cache_writes():
+    span = FakeSpan()
+    span.attributes.update(
+        {
+            "llm.model": "claude-opus-4-1",
+            "llm.vendor": "anthropic",
+            "llm.usage.prompt_tokens": 20,
+            "llm.usage.completion_tokens": 5,
+            "llm.usage.cache_write_tokens": 1_000,
+            "llm.usage.cache_write_1h_tokens": 400,
+        }
+    )
+    CostAnnotatingProcessor(pricing_table=TABLE).on_end(span)
+
+    expected = (
+        20 * 0.015 / 1000
+        + 5 * 0.075 / 1000
+        + 600 * 0.01875 / 1000
+        + 400 * 0.03 / 1000
+    )
+    assert span.attributes["llm.cost.usd"] == pytest.approx(expected)
 
 
 # -- OpenAI -------------------------------------------------------------------

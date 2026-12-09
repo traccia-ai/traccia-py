@@ -16,10 +16,11 @@ def _compute_cost(
     vendor: str = "anthropic",
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
 ) -> Optional[float]:
     """Cost of one call, priced like its span: with the vendor it sets as llm.vendor, from the
     shared resolver's table (which includes pricing overrides). Cache reads and writes are
-    priced at the model's cache rates."""
+    priced at the model's cache rates, one-hour cache writes at their own rate."""
     if not model or prompt_tokens is None or completion_tokens is None:
         return None
     try:
@@ -32,6 +33,7 @@ def _compute_cost(
             get_resolver().pricing_table,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
             vendor=vendor,
         )
     except Exception:
@@ -140,9 +142,15 @@ def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> Non
     input_tokens_val = _safe_get(usage, "input_tokens")
     output_tokens_val = _safe_get(usage, "output_tokens")
     # Anthropic reports cache reads and writes apart from input_tokens (the uncached input),
-    # so each is recorded and priced at its own rate.
+    # so each is recorded and priced at its own rate. One-hour cache writes cost more than
+    # the default five-minute ones, so the TTL breakdown is kept when the response has it.
     cache_read_val = _count(_safe_get(usage, "cache_read_input_tokens"))
-    cache_write_val = _count(_safe_get(usage, "cache_creation_input_tokens"))
+    cache_write_5m = _count(_safe_get(usage, "cache_creation.ephemeral_5m_input_tokens"))
+    cache_write_1h = _count(_safe_get(usage, "cache_creation.ephemeral_1h_input_tokens"))
+    cache_write_val = _count(_safe_get(usage, "cache_creation_input_tokens")) or (
+        cache_write_5m + cache_write_1h
+    )
+    cache_write_1h_val = min(cache_write_1h, cache_write_val)
     if usage:
         span.set_attribute("llm.usage.source", "provider_usage")
         # Provide OpenAI-style aliases so downstream processors (cost, etc.)
@@ -161,6 +169,8 @@ def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> Non
             span.set_attribute("llm.usage.cache_read_tokens", cache_read_val)
         if cache_write_val:
             span.set_attribute("llm.usage.cache_write_tokens", cache_write_val)
+        if cache_write_1h_val:
+            span.set_attribute("llm.usage.cache_write_1h_tokens", cache_write_1h_val)
     stop_reason = _safe_get(resp, "stop_reason")
     if stop_reason:
         span.set_attribute("llm.stop_reason", stop_reason)
@@ -173,10 +183,16 @@ def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> Non
         output_tokens_val,
         cache_read_tokens=cache_read_val,
         cache_write_tokens=cache_write_val,
+        cache_write_1h_tokens=cache_write_1h_val,
     )
     _record_llm_metrics(
         model=model,
-        input_tokens=input_tokens_val,
+        # input_tokens excludes cached input; the metric counts all of it.
+        input_tokens=(
+            input_tokens_val + cache_read_val + cache_write_val
+            if input_tokens_val is not None
+            else None
+        ),
         output_tokens=output_tokens_val,
         duration=duration_val,
         cost=cost_val
