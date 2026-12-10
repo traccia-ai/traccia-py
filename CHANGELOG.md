@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- A `max_spans_per_second` below 1 no longer drops every span.
+
 ## [0.1.36] - 2026-11-28
 
 ### Fixed
