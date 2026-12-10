@@ -176,15 +176,48 @@ class TestAgentsHierarchy(_TracingTest):
         self.assertEqual(agent.end_time_ns, agent.start_time_ns)
 
     def test_root_covers_a_child_timestamped_past_our_clock(self):
-        future = datetime.now(timezone.utc) + timedelta(seconds=2)
+        now = datetime.now(timezone.utc)
+        future = now + timedelta(seconds=2)
+        times = dict(started_at=_iso(now), ended_at=_iso(future))
         p = self.processor
-        p.on_trace_start(_trace("trace_f"))
-        p.on_span_start(_span("a", "trace_f", None, "agent", "triage"))
-        p.on_span_end(_span("a", "trace_f", None, "agent", "triage", ended_at=_iso(future)))
+        p.on_trace_start(_trace("trace_f", started_at=_iso(now - timedelta(milliseconds=1))))
+        p.on_span_start(_span("a", "trace_f", None, "agent", "triage", **times))
+        p.on_span_end(_span("a", "trace_f", None, "agent", "triage", **times))
         p.on_trace_end(_trace("trace_f"))
         spans = self.exported()
         self.assertEqual(spans["agent.triage"].end_time_ns, _ns(future))
         self.assertGreaterEqual(spans["Agent workflow"].end_time_ns, _ns(future))
+
+    def _one_timestamp_missing(self, trace_id, start_times, end_times):
+        """Start and end callbacks ~20ms apart, the recorded start 30s earlier; returns span and metrics."""
+        recorder = unittest.mock.MagicMock()
+        p = self.processor
+        with unittest.mock.patch("traccia.metrics.recorder.get_metrics_recorder", return_value=recorder):
+            p.on_trace_start(_trace(trace_id, started_at=_iso(datetime.now(timezone.utc) - timedelta(seconds=31))))
+            p.on_span_start(_span("a", trace_id, None, "agent", "triage", **start_times))
+            time.sleep(0.02)
+            p.on_span_end(_span("a", trace_id, None, "agent", "triage", **end_times))
+            p.on_trace_end(_trace(trace_id))
+        return self.exported()["agent.triage"], recorder.record_agent_execution_time.call_args.args[0]
+
+    def test_recorded_start_without_end_uses_callback_elapsed_time(self):
+        """Review: a start 30s back and no end must not report 30s of work."""
+        started = datetime.now(timezone.utc) - timedelta(seconds=30)
+        times = dict(started_at=_iso(started))  # SDK gives no ended_at
+        agent, execution_time = self._one_timestamp_missing("trace_s", times, times)
+        duration_s = (agent.end_time_ns - agent.start_time_ns) / 1e9
+        self.assertEqual(agent.start_time_ns, _ns(started))  # the recorded start is kept
+        self.assertGreaterEqual(duration_s, 0.015)
+        self.assertLess(duration_s, 1.0)  # callback elapsed, not ~30s
+        self.assertAlmostEqual(execution_time, duration_s, places=6)
+
+    def test_recorded_end_without_start_uses_callback_elapsed_time(self):
+        ended = datetime.now(timezone.utc) + timedelta(seconds=30)
+        agent, execution_time = self._one_timestamp_missing("trace_e2", {}, dict(ended_at=_iso(ended)))
+        duration_s = (agent.end_time_ns - agent.start_time_ns) / 1e9
+        self.assertGreaterEqual(duration_s, 0.015)
+        self.assertLess(duration_s, 1.0)  # not until the recorded end, ~30s away
+        self.assertAlmostEqual(execution_time, duration_s, places=6)
 
     def test_missing_timestamps_fall_back_to_callback_time(self):
         before = time.time_ns()

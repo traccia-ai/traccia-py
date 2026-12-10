@@ -127,6 +127,7 @@ class TracciaAgentsTracingProcessor:
                 attributes["agents.parent_id"] = parent_id
 
             parent = self._resolve_parent(span)
+            callback_start_ns = time.time_ns()
             framework_start_ns = _iso_to_ns(getattr(span, "started_at", None))
             start_ns = framework_start_ns
             parent_start_ns = getattr(parent, "start_time_ns", None)
@@ -141,10 +142,29 @@ class TracciaAgentsTracingProcessor:
                 "span": traccia_span,
                 "trace_id": trace_id,
                 "framework_start_ns": framework_start_ns,
+                "callback_start_ns": callback_start_ns,
             }
         except Exception:
             # Don't break agent execution
             pass
+
+    @staticmethod
+    def _span_end_and_duration(entry: dict[str, Any], span: Any, start_ns: int) -> tuple[int, float]:
+        """End time (epoch ns) and duration (seconds) for an Agents span ending now.
+
+        Both Agents timestamps: the framework's end and duration. Otherwise the time
+        between the start and end callbacks, measured from the span's start, so a span
+        never pairs a framework time with a callback time (a recorded start with a
+        missing end would otherwise span all the time since the start was recorded).
+        """
+        callback_end_ns = time.time_ns()
+        framework_start_ns = entry.get("framework_start_ns")
+        framework_end_ns = _iso_to_ns(getattr(span, "ended_at", None))
+        if framework_start_ns is not None and framework_end_ns is not None:
+            # Never before the span's start, which may be clamped into its parent.
+            return max(framework_end_ns, start_ns), max(framework_end_ns - framework_start_ns, 0) / 1e9
+        elapsed_ns = max(callback_end_ns - (entry.get("callback_start_ns") or callback_end_ns), 0)
+        return start_ns + elapsed_ns, elapsed_ns / 1e9
 
     def on_span_end(self, span: Span[Any]) -> None:
         """Called when an Agents span ends."""
@@ -156,18 +176,10 @@ class TracciaAgentsTracingProcessor:
                 return
             traccia_span = entry["span"]
 
-            # The framework's end time, never before the span's start.
-            framework_end_ns = _iso_to_ns(getattr(span, "ended_at", None))
-            end_ns = max(framework_end_ns or time.time_ns(), traccia_span.start_time_ns)
+            end_ns, duration = self._span_end_and_duration(entry, span, traccia_span.start_time_ns)
             trace_entry = self._trace_map.get(entry.get("trace_id"))
             if trace_entry is not None:
                 trace_entry["last_end_ns"] = max(trace_entry.get("last_end_ns") or 0, end_ns)
-            # Metrics report the framework's own duration when it gave both times.
-            framework_start_ns = entry.get("framework_start_ns")
-            if framework_start_ns is not None and framework_end_ns is not None:
-                duration = max(framework_end_ns - framework_start_ns, 0) / 1e9
-            else:
-                duration = (end_ns - traccia_span.start_time_ns) / 1e9
 
             # Update attributes with final data
             span_data = span.span_data
