@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
 
+## [0.1.36] - 2026-11-28
+
+### Fixed
+- An exception is exported as one `exception` span event per occurrence. Before, an exception that escaped `@observe()` (sync or async), an instrumented call (requests, OpenAI, Anthropic, Gemini, Groq, LangChain, CrewAI), an explicit `trace(...)`, or `SpanScope.end(error)` after the caller had already recorded it was exported twice, and `TracciaSpanAdapter.record_exception` always exported two events. A span's exit no longer records an exception that was already recorded on it; explicit `record_exception` calls always record, so the same exception recorded in two attempts is still two events. Spans already exported keep their duplicate events
+- A span used as a context manager (sync or async) now records an exception whose truth value is `False` (a custom `__bool__` or `__len__`). Before, it escaped the span with no `exception` event.
+
 ## [0.1.35] - 2026-11-21
 
 ### Added
