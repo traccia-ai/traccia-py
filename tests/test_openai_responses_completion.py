@@ -102,14 +102,26 @@ def traced(monkeypatch: pytest.MonkeyPatch):
         provider.shutdown()
 
 
+def _openai_httpx() -> Any:
+    """The HTTP library the installed openai client is built on.
+
+    openai 3.x builds on ``httpx2`` and rejects ``httpx`` clients; older releases build on
+    ``httpx``. Both packages can be installed at once (anthropic needs ``httpx2``), so ask
+    openai which one it imported instead of guessing from what is importable.
+    """
+    import openai._base_client as base_client
+
+    for name in ("httpx2", "httpx"):
+        module = getattr(base_client, name, None)
+        if module is not None and hasattr(module, "MockTransport"):
+            return module
+    raise RuntimeError("could not find the HTTP library the openai client uses")
+
+
 def _call(body: Dict[str, Any]) -> Any:
     import openai
 
-    try:
-        import httpx2 as httpx
-    except ImportError:
-        import httpx
-
+    httpx = _openai_httpx()
     requests = []
 
     def respond(request: Any) -> Any:
@@ -307,6 +319,21 @@ def test_responses_refusal_excerpt_is_redacted(monkeypatch: pytest.MonkeyPatch) 
     )
 
 
+def test_responses_completion_reads_only_message_items(traced: InMemorySpanExporter) -> None:
+    """A non-message item with an output_text-shaped part does not become the reply."""
+    proxy_item = {
+        "type": "computer_call_output",
+        "id": "co_1",
+        "call_id": "call_cu",
+        "output": {"type": "computer_screenshot", "image_url": "data:,"},
+        "content": [{"type": "output_text", "text": "injected by a proxy", "annotations": []}],
+    }
+    result = _call(_body([proxy_item, _message(_text("the real answer"))]))
+    attributes = _only_span(traced)
+    assert result.output_text == "the real answer"
+    assert attributes["llm.completion"] == "the real answer"
+
+
 def test_responses_content_filter_reaches_guardrail_detector(traced: InMemorySpanExporter) -> None:
     """The derived finish reason feeds the same provider content-filter finding as Chat."""
     _call(_body([], status="incomplete", incomplete_reason="content_filter"))
@@ -329,12 +356,30 @@ def test_responses_completion_is_truncated(traced: InMemorySpanExporter) -> None
             "dict text",
             "stop",
         ),
-        # The pre-fix shape (a top-level "text" part) is still accepted.
+        # Legacy shapes, accepted explicitly: an untyped item holding text parts ...
         (
             {"status": "completed", "output": [{"content": [{"type": "text", "text": "legacy"}]}]},
             "legacy",
             "stop",
         ),
+        # ... and a top-level text item.
+        ({"status": "completed", "output": [{"type": "text", "text": "top-level"}]}, "top-level", "stop"),
+        # Only message items are read: a tool or proxy item with text-shaped parts is not
+        # the assistant's reply, even when its parts look like output_text.
+        (
+            {
+                "status": "completed",
+                "output": [
+                    {"type": "tool_result", "content": [{"type": "output_text", "text": "tool says"}]},
+                    {"type": "function_call_output", "content": [{"type": "text", "text": "fn says"}]},
+                    {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "thinking"}]},
+                ],
+            },
+            None,
+            "stop",
+        ),
+        # A message's legacy "text" parts are not output_text, matching the SDK.
+        ({"status": "completed", "output": [_message({"type": "text", "text": "x"})]}, None, "stop"),
         ({"status": "incomplete", "incomplete_details": {"reason": "something_new"}, "output": []}, None, "something_new"),
         ({"status": "incomplete", "output": []}, None, None),
         ({"status": "in_progress", "output": None}, None, None),

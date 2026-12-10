@@ -139,9 +139,14 @@ def _responses_completion(resp: Any) -> Optional[str]:
     """The text a Responses API response produced, or None when it produced none.
 
     Text lives two levels down: ``output`` is a list of items, and each ``message`` item
-    holds ``content`` parts of type ``output_text``. They are joined the way the SDK's own
-    ``Response.output_text`` joins them. A response that only refused yields the refusal
-    text, so a refusal is still visible on the span.
+    holds ``content`` parts of type ``output_text``. Like the SDK's own
+    ``Response.output_text``, only ``message`` items are read, and their text parts are
+    joined with no separator. Other items (tool calls, tool outputs, reasoning) are never
+    read, even when they carry text-shaped parts. A response that only refused yields the
+    refusal text, so a refusal is still visible on the span.
+
+    Two older shapes are accepted, explicitly: a top-level ``{"type": "text", "text": ...}``
+    item, and an item with no ``type`` whose content holds ``text`` parts.
     """
     output = _field(resp, "output")
     if not isinstance(output, (list, tuple)):
@@ -149,22 +154,34 @@ def _responses_completion(resp: Any) -> Optional[str]:
     texts = []
     refusals = []
     for item in output:
-        content = _field(item, "content")
-        if not isinstance(content, (list, tuple)):
-            continue
-        for part in content:
-            part_type = _field(part, "type")
-            # "text" is accepted for older or hand-built payloads.
-            if part_type in ("output_text", "text"):
-                text = _field(part, "text")
-                if isinstance(text, str):
-                    texts.append(text)
-            elif part_type == "refusal":
-                refusal = _field(part, "refusal")
-                if isinstance(refusal, str):
-                    refusals.append(refusal)
+        item_type = _field(item, "type")
+        if item_type == "message":
+            for part in _parts(item):
+                part_type = _field(part, "type")
+                if part_type == "output_text":
+                    _append_str(texts, _field(part, "text"))
+                elif part_type == "refusal":
+                    _append_str(refusals, _field(part, "refusal"))
+        elif item_type == "text":
+            # Legacy: the text is the item itself.
+            _append_str(texts, _field(item, "text"))
+        elif item_type is None:
+            # Legacy: an untyped item holding text parts.
+            for part in _parts(item):
+                if _field(part, "type") in ("text", "output_text"):
+                    _append_str(texts, _field(part, "text"))
     completion = "".join(texts) or "".join(refusals)
     return completion or None
+
+
+def _parts(item: Any) -> list:
+    content = _field(item, "content")
+    return list(content) if isinstance(content, (list, tuple)) else []
+
+
+def _append_str(out: list, value: Any) -> None:
+    if isinstance(value, str):
+        out.append(value)
 
 
 def _responses_finish_reason(resp: Any) -> Optional[str]:
