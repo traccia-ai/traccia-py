@@ -51,7 +51,7 @@ def test_status_url_override():
 def test_cache_hit():
     cache = AgentStatusCache(ttl_seconds=60)
     cache.set("a1", "allowed")
-    assert cache.get("a1") == ("allowed", None)
+    assert cache.get("a1") == ("allowed", None, {})
 
 
 def test_cache_expiry():
