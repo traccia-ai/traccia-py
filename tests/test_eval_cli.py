@@ -16,6 +16,34 @@ def test_unknown_flag_is_a_usage_error(tmp_path):
     assert body["code"] == "bad_flags"
 
 
+def test_unknown_flag_with_equals_output_writes_summary(tmp_path):
+    out = tmp_path / "summary.json"
+    code = main(["eval", "task.py", f"--output={out}", "--dataset", "demo", "--nope"])
+    assert code == 2
+    body = json.loads(out.read_text())
+    assert body["exit_code"] == 2
+    assert body["code"] == "bad_flags"
+
+
+def test_last_output_flag_wins_and_abbreviations(tmp_path):
+    out = tmp_path / "summary.json"
+    code = main(
+        [
+            "eval",
+            "task.py",
+            "--output=/tmp/first.json",
+            f"--out={out}",
+            "--dataset",
+            "demo",
+            "--nope",
+        ]
+    )
+    assert code == 2
+    body = json.loads(out.read_text())
+    assert body["exit_code"] == 2
+    assert body["code"] == "bad_flags"
+
+
 def test_missing_api_key_on_baseline_writes_a_summary(tmp_path):
     script = tmp_path / "task.py"
     script.write_text("def task(item):\n    return 'ok'\n")
