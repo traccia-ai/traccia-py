@@ -189,7 +189,7 @@ def patch_openai() -> bool:
             if prompt_text:
                 attributes["llm.prompt"] = prompt_text
             t0 = time.perf_counter()
-            with tracer.start_as_current_span("llm.openai.chat.completions", attributes=attributes) as span:
+            with tracer.start_as_current_span("llm.openai.chat.completions", attributes=attributes, **_agents_parent()) as span:
                 decision = None
                 try:
                     from traccia.governance.pep import enforce_llm_call, finish_llm_call
@@ -405,7 +405,7 @@ def patch_openai_responses() -> bool:
                 attributes["llm.prompt"] = prompt_text[:2000]
             
             t0 = time.perf_counter()
-            with tracer.start_as_current_span("llm.openai.responses", attributes=attributes) as span:
+            with tracer.start_as_current_span("llm.openai.responses", attributes=attributes, **_agents_parent()) as span:
                 decision = None
                 target = None
                 try:
@@ -522,6 +522,21 @@ def patch_openai_responses() -> bool:
     if patched_any:
         _responses_patched = True
     return patched_any
+
+
+def _agents_parent():
+    """Inside an OpenAI Agents SDK run that Traccia traces: ``{"parent": <span of the Agents step making this call>}``.
+
+    Without it the client span would start a trace of its own, outside the agent's run (the Agents SDK keeps its
+    own span context, not Traccia's). Outside such a run it returns ``{}``, so the span starts exactly as before.
+    """
+    try:
+        from traccia.integrations.openai_agents import client_call_parent
+
+        parent = client_call_parent()
+    except Exception:
+        return {}
+    return {"parent": parent} if parent is not None else {}
 
 
 def _get_tracer(name: str):
