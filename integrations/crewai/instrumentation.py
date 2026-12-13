@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import inspect
+import json
 import logging
 import time
 from typing import Any, Callable, Optional
@@ -99,6 +101,7 @@ def instrument_crewai() -> bool:
     - Crew.kickoff / kickoff_async -> crew execution span
     - Task.execute_sync / execute_async -> task execution span
     - Agent.execute_task -> agent execution span
+    - CrewStructuredTool.invoke / ainvoke -> tool call span (span.type tool)
     
     LLM calls are captured by Traccia's existing OpenAI patching and will
     automatically nest under agent spans due to OpenTelemetry context propagation.
@@ -142,6 +145,15 @@ def instrument_crewai() -> bool:
                 logger.debug("LLM.call instrumentation added")
         except (ImportError, AttributeError) as e:
             logger.debug(f"LLM.call not available for instrumentation: {e}")
+
+        # Wrap tool calls. Agents run tools through CrewStructuredTool.invoke / ainvoke
+        # (crewai.tools.tool_usage), which call the tool's _run directly, not BaseTool.run.
+        try:
+            from crewai.tools.structured_tool import CrewStructuredTool
+            _wrap_method(CrewStructuredTool, "invoke", _create_tool_wrapper, "crewai.tool")
+            _wrap_method(CrewStructuredTool, "ainvoke", _create_tool_wrapper, "crewai.tool")
+        except (ImportError, AttributeError) as e:
+            logger.debug(f"CrewStructuredTool not available for instrumentation: {e}")
         
         _instrumented = True
         logger.info("CrewAI instrumentation completed successfully")
@@ -450,6 +462,89 @@ def _create_llm_wrapper(original_method: Callable, span_name: str) -> Callable:
                             pass
                 raise
     
+    return wrapper
+
+
+def _observed_as_tool(tool: Any) -> bool:
+    """True when the tool's function already has @observe(as_type="tool"), which records the call itself."""
+    original = getattr(tool, "_original_tool", None)
+    for fn in (getattr(original, "func", None), getattr(original, "_run", None), getattr(tool, "func", None)):
+        if getattr(fn, "_traccia_observe_type", None) == "tool":
+            return True
+    return False
+
+
+def _tool_input(tool_input: Any) -> str:
+    """The tool's arguments as JSON, without the security_context CrewAI adds to every call."""
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            return tool_input[:1000]
+    if isinstance(tool_input, dict):
+        tool_input = {k: v for k, v in tool_input.items() if k != "security_context"}
+    try:
+        return json.dumps(tool_input, default=str)[:1000]
+    except Exception:
+        return str(tool_input)[:1000]
+
+
+def _start_tool_span(tool: Any, args: tuple, kwargs: dict):
+    import traccia
+
+    name = str(getattr(tool, "name", None) or "tool")
+    attributes = {
+        "span.type": "tool",
+        "crewai.type": "tool",
+        "crewai.tool.name": name,
+        "crewai.tool.input": _tool_input(args[0] if args else kwargs.get("input")),
+    }
+    attributes = _attach_run_identity(attributes)
+    return traccia.get_tracer("crewai").start_as_current_span(f"crewai.tool.{name}", attributes=attributes)
+
+
+def _record_tool_error(span: Any, e: Exception) -> None:
+    if span and hasattr(span, "record_exception"):
+        span.record_exception(e)
+        from traccia.tracer.span import SpanStatus
+        try:
+            span.set_status(SpanStatus.ERROR, str(e))
+        except Exception:
+            pass
+
+
+def _create_tool_wrapper(original_method: Callable, span_name: str) -> Callable:
+    """Create a wrapper for CrewStructuredTool.invoke / ainvoke: one span per tool call."""
+
+    if inspect.iscoroutinefunction(original_method):
+        @functools.wraps(original_method)
+        async def async_wrapper(self, *args, **kwargs):
+            if _observed_as_tool(self):
+                return await original_method(self, *args, **kwargs)
+            with _start_tool_span(self, args, kwargs) as span:
+                try:
+                    result = await original_method(self, *args, **kwargs)
+                    _safe_set_attribute(span, "crewai.tool.output", str(result)[:1000])
+                    return result
+                except Exception as e:
+                    _record_tool_error(span, e)
+                    raise
+
+        return async_wrapper
+
+    @functools.wraps(original_method)
+    def wrapper(self, *args, **kwargs):
+        if _observed_as_tool(self):
+            return original_method(self, *args, **kwargs)
+        with _start_tool_span(self, args, kwargs) as span:
+            try:
+                result = original_method(self, *args, **kwargs)
+                _safe_set_attribute(span, "crewai.tool.output", str(result)[:1000])
+                return result
+            except Exception as e:
+                _record_tool_error(span, e)
+                raise
+
     return wrapper
 
 
