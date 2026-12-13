@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- CrewAI tool calls are traced. Each call an agent makes through `CrewStructuredTool.invoke` / `ainvoke` (how CrewAI runs tools, including `@tool` functions) is a `crewai.tool.<name>` span with `span.type` `tool`, under the agent's span, recording `crewai.tool.input` (the arguments as JSON, without CrewAI's `security_context`), `crewai.tool.output` and any exception. Before, only the crew, tasks, agents and LLM calls were traced, so tool calls needed `@observe(as_type="tool")`. A tool whose function already has `@observe(as_type="tool")` gets no second span, so each call still counts once
 - OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). When the Agents SDK leaves out one of the two times, the span lasts as long as the time between its start and end callbacks, so a recorded start is never paired with a callback time. A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
 
 ## [0.1.36] - 2026-11-28

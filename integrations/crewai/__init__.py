@@ -9,8 +9,8 @@ def install(enabled: Optional[bool] = None) -> bool:
     """
     Install Traccia tracing for CrewAI.
     
-    This instruments CrewAI's core components (Crew, Task, Agent, LLM) to capture
-    crew executions, task runs, agent steps, and LLM calls as Traccia spans.
+    This instruments CrewAI's core components (Crew, Task, Agent, LLM, tools) to capture
+    crew executions, task runs, agent steps, LLM calls and tool calls as Traccia spans.
     
     Args:
         enabled: If False, skip installation. If None, check config.

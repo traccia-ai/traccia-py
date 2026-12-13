@@ -330,7 +330,10 @@ def observe(
                     
                     raise
 
-        return async_wrapper if is_coro else sync_wrapper
+        wrapper = async_wrapper if is_coro else sync_wrapper
+        # Lets framework integrations (CrewAI tools) skip their own span when this one already records the call.
+        wrapper._traccia_observe_type = as_type
+        return wrapper
 
     return decorator
 

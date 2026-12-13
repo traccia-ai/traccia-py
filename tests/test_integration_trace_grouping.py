@@ -291,3 +291,77 @@ class TestLangChainGrouping(_TracingTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCrewAIToolCalls(_TracingTest):
+    """CrewAI runs tools through CrewStructuredTool.invoke / ainvoke; each call is one tool span."""
+
+    def _tool_class(self):
+        from traccia.integrations.crewai.instrumentation import (
+            _create_tool_wrapper,
+            _wrap_method,
+        )
+
+        class StructuredTool:  # stand-in for crewai.tools.structured_tool.CrewStructuredTool
+            def __init__(self, name, func, original_tool=None):
+                self.name, self.func, self._original_tool = name, func, original_tool
+
+            def invoke(self, input, config=None, **kwargs):
+                args = {k: v for k, v in input.items() if k != "security_context"}
+                return self.func(**args)
+
+            async def ainvoke(self, input, config=None, **kwargs):  # like CrewAI's: does not go through invoke
+                return self.func(**input)
+
+        _wrap_method(StructuredTool, "invoke", _create_tool_wrapper, "crewai.tool")
+        _wrap_method(StructuredTool, "ainvoke", _create_tool_wrapper, "crewai.tool")
+        return StructuredTool
+
+    def _get_order(self, order_id):
+        return f"Order {order_id}: 3 days late"
+
+    def test_tool_call_is_a_tool_span_in_the_agent_span(self):
+        import traccia
+
+        tool = self._tool_class()("get_order", self._get_order)
+        with traccia.get_tracer("test").start_as_current_span("crewai.agent.Support agent"):
+            result = tool.invoke(input={"order_id": "A-1042", "security_context": {"agent_fingerprint": "x"}})
+        self.assertEqual(result, "Order A-1042: 3 days late")
+        spans = self.exported()
+        self.assert_tree(spans, "crewai.agent.Support agent", {"crewai.tool.get_order": "crewai.agent.Support agent"})
+        span = next(s for s in spans if s.name == "crewai.tool.get_order")
+        self.assertEqual(span.attributes["span.type"], "tool")
+        self.assertEqual(span.attributes["crewai.tool.name"], "get_order")
+        self.assertEqual(span.attributes["crewai.tool.input"], '{"order_id": "A-1042"}')
+        self.assertEqual(span.attributes["crewai.tool.output"], "Order A-1042: 3 days late")
+
+    def test_async_tool_call(self):
+        import asyncio
+
+        tool = self._tool_class()("get_order", self._get_order)
+        self.assertEqual(asyncio.run(tool.ainvoke({"order_id": "A-7"})), "Order A-7: 3 days late")
+        [span] = self.exported()
+        self.assertEqual((span.name, span.attributes["span.type"]), ("crewai.tool.get_order", "tool"))
+        self.assertEqual(span.attributes["crewai.tool.input"], '{"order_id": "A-7"}')
+
+    def test_failed_tool_call_records_the_error(self):
+        def broken(order_id):
+            raise ValueError("no such order")
+
+        tool = self._tool_class()("get_order", broken)
+        with self.assertRaises(ValueError):
+            tool.invoke(input={"order_id": "A-1"})
+        [span] = self.exported()
+        self.assertEqual(span.name, "crewai.tool.get_order")
+        self.assertEqual([e["name"] if isinstance(e, dict) else e.name for e in span.events], ["exception"])
+
+    def test_tool_with_observe_is_counted_once(self):
+        from traccia import observe
+
+        observed = observe(as_type="tool")(self._get_order)
+        original = SimpleNamespace(func=observed)  # what @tool builds: a Tool whose func is the decorated function
+        tool = self._tool_class()("get_order", observed, original_tool=original)
+        tool.invoke(input={"order_id": "A-1042"})
+        spans = self.exported()
+        self.assertEqual([s.name for s in spans], ["_get_order"])
+        self.assertEqual(spans[0].attributes["span.type"], "tool")
