@@ -3,6 +3,7 @@
 from typing import Optional
 
 _installed = False
+_processor = None  # the registered TracciaAgentsTracingProcessor, once install() has run
 
 
 def install(enabled: Optional[bool] = None) -> bool:
@@ -31,7 +32,7 @@ def install(enabled: Optional[bool] = None) -> bool:
         This is automatically called by `traccia.init()` when the `openai-agents`
         package is installed, unless disabled via config.
     """
-    global _installed
+    global _installed, _processor
     
     if _installed:
         return True
@@ -59,6 +60,7 @@ def install(enabled: Optional[bool] = None) -> bool:
         processor = TracciaAgentsTracingProcessor()
         add_trace_processor(processor)
         
+        _processor = processor
         _installed = True
         return True
         
@@ -70,4 +72,28 @@ def install(enabled: Optional[bool] = None) -> bool:
         return False
 
 
-__all__ = ["install"]
+def client_call_parent():
+    """The Traccia span of the Agents SDK span that is making a model call right now, if Traccia traces it.
+
+    Called by the OpenAI client instrumentation. Inside an Agents SDK run, the model call happens inside the
+    SDK's ``response`` (Responses API) or ``generation`` (Chat Completions) span; the client span is then
+    started under that span's Traccia span, so the run stays one trace. The Agents span is marked so it is not
+    counted as a second LLM call (the client span carries the model, tokens, cost and policy decision).
+
+    Returns:
+        The Traccia span to use as parent, or None outside an Agents SDK run (or when the integration is off).
+    """
+    if _processor is None:
+        return None
+    try:
+        from agents.tracing import get_current_span
+
+        current = get_current_span()
+    except Exception:
+        return None
+    if current is None:
+        return None
+    return _processor.client_call_parent(current)
+
+
+__all__ = ["client_call_parent", "install"]

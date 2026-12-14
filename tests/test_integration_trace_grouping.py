@@ -91,6 +91,86 @@ class TestOpenAIAgentsGrouping(_TracingTest):
             })
 
 
+class TestOpenAIAgentsModelCalls(_TracingTest):
+    """Model calls in an Agents SDK run: Responses API usage, and the OpenAI client span nesting in the run."""
+
+    def _response_span(self, trace_id, parent_id, usage=(66, 19)):
+        response = SimpleNamespace(id="resp_1", model="gpt-4o-mini-2024-07-18",
+                                   usage=SimpleNamespace(input_tokens=usage[0], output_tokens=usage[1]))
+        return SimpleNamespace(span_id=f"{trace_id}-r", trace_id=trace_id, parent_id=parent_id,
+                               span_data=SimpleNamespace(type="response", response=response), error=None)
+
+    def _start(self, processor, trace_id):
+        trace = SimpleNamespace(trace_id=trace_id, name="Agent workflow")
+        agent = SimpleNamespace(span_id=f"{trace_id}-a", trace_id=trace_id, parent_id=None,
+                                span_data=SimpleNamespace(type="agent", name="support"), error=None)
+        processor.on_trace_start(trace)
+        processor.on_span_start(agent)
+        return trace, agent
+
+    def _finish(self, processor, trace, *spans):
+        for span in spans:
+            processor.on_span_end(span)
+        processor.on_trace_end(trace)
+
+    def test_response_span_records_model_and_usage(self):
+        from traccia.integrations.openai_agents.processor import TracciaAgentsTracingProcessor
+
+        processor = TracciaAgentsTracingProcessor()
+        trace, agent = self._start(processor, "trace_r")
+        response = self._response_span("trace_r", agent.span_id)
+        processor.on_span_start(response)
+        self._finish(processor, trace, response, agent)
+
+        span = next(s for s in self.exported() if s.name == "agent.response")
+        self.assertEqual(span.attributes.get("llm.model"), "gpt-4o-mini-2024-07-18")
+        self.assertEqual(span.attributes.get("llm.usage.prompt_tokens"), 66)
+        self.assertEqual(span.attributes.get("llm.usage.completion_tokens"), 19)
+        self.assertEqual(span.attributes.get("llm.usage.total_tokens"), 85)
+
+    def test_client_span_nests_in_the_run_and_counts_once(self):
+        import sys
+
+        import traccia
+        import traccia.integrations.openai_agents as oa
+        from traccia.instrumentation.openai import _agents_parent
+        from traccia.integrations.openai_agents.processor import TracciaAgentsTracingProcessor
+
+        processor = TracciaAgentsTracingProcessor()
+        trace, agent = self._start(processor, "trace_c")
+        response = self._response_span("trace_c", agent.span_id)
+        processor.on_span_start(response)
+
+        # The Agents SDK's current span while it calls the model; the integration as install() leaves it
+        fake_tracing = SimpleNamespace(get_current_span=lambda: response)
+        with unittest.mock.patch.dict(sys.modules, {"agents": SimpleNamespace(tracing=fake_tracing),
+                                                    "agents.tracing": fake_tracing}), \
+                unittest.mock.patch.object(oa, "_processor", processor):
+            parent = _agents_parent()
+            self.assertIn("parent", parent)
+            tracer = traccia.get_tracer("openai.responses")
+            with tracer.start_as_current_span("llm.openai.responses", attributes={"llm.model": "gpt-4o-mini"}, **parent):
+                pass
+        self._finish(processor, trace, response, agent)
+
+        spans = self.exported()
+        by_name = {s.name: s for s in spans}
+        self.assertEqual({s.context.trace_id for s in spans}, {by_name["Agent workflow"].context.trace_id})
+        self.assertEqual(by_name["llm.openai.responses"].parent_span_id, by_name["agent.response"].context.span_id)
+        step = by_name["agent.response"]
+        self.assertEqual(step.attributes.get("span.type"), "agent")
+        self.assertNotIn("llm.usage.total_tokens", step.attributes)
+        self.assertNotIn("llm.model", step.attributes)
+
+    def test_no_parent_outside_an_agents_run(self):
+        import traccia.integrations.openai_agents as oa
+        from traccia.instrumentation.openai import _agents_parent
+
+        with unittest.mock.patch.object(oa, "_processor", None):
+            # no parent= at all, so the span starts exactly as it did before (and custom tracers need not take it)
+            self.assertEqual(_agents_parent(), {})
+
+
 class TestLangChainGrouping(_TracingTest):
     def setUp(self):
         super().setUp()
@@ -228,6 +308,7 @@ class TestLangChainGrouping(_TracingTest):
     def test_many_async_invocations_in_one_coroutine_stay_separate_traces(self):
         # More than the resolver's 64-step bound: leaked activations must not chain up.
         import asyncio
+
         from opentelemetry.trace import get_current_span as otel_current
         from traccia.utils.helpers import _LEAKED
 
@@ -253,6 +334,7 @@ class TestLangChainGrouping(_TracingTest):
 
     def test_two_async_invocations_inside_an_outer_span_both_join_it(self):
         import asyncio
+
         from traccia import trace
 
         chain, parents = self._real_chain(), []

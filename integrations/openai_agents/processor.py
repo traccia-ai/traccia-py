@@ -60,6 +60,8 @@ class TracciaAgentsTracingProcessor:
         self._trace_map: dict[str, dict[str, Any]] = {}
         # Agents span_id -> {"span": Traccia span, "trace_id": Agents trace_id}
         self._span_map: dict[str, dict[str, Any]] = {}
+        # Agents span ids whose model call was recorded by the OpenAI client instrumentation (a child span)
+        self._client_recorded = set()
         self._tracer = None
 
     def _get_tracer(self):
@@ -148,6 +150,20 @@ class TracciaAgentsTracingProcessor:
             # Don't break agent execution
             pass
 
+    def client_call_parent(self, agents_span: Any) -> Any:
+        """Traccia span for an Agents ``response`` / ``generation`` span whose model call the client patch traces.
+
+        Marks the span so ``on_span_end`` leaves the LLM attributes to the client span (no double count).
+        Returns None for other span types, or for spans this processor did not start.
+        """
+        span_type = getattr(getattr(agents_span, "span_data", None), "type", None)
+        span_id = getattr(agents_span, "span_id", None)
+        entry = self._span_map.get(span_id)
+        if entry is None or span_type not in ("response", "generation"):
+            return None
+        self._client_recorded.add(span_id)
+        return entry["span"]
+
     @staticmethod
     def _span_end_and_duration(entry: dict[str, Any], span: Any, start_ns: int) -> tuple[int, float]:
         """End time (epoch ns) and duration (seconds) for an Agents span ending now.
@@ -181,9 +197,16 @@ class TracciaAgentsTracingProcessor:
             if trace_entry is not None:
                 trace_entry["last_end_ns"] = max(trace_entry.get("last_end_ns") or 0, end_ns)
 
+            client_recorded = span.span_id in self._client_recorded
+            self._client_recorded.discard(span.span_id)
+
             # Update attributes with final data
             span_data = span.span_data
-            self._update_span_attributes(traccia_span, span_data)
+            if client_recorded:
+                # The OpenAI client span (a child) is the LLM call: this span is only the step around it.
+                traccia_span.set_attribute("span.type", "agent")
+            else:
+                self._update_span_attributes(traccia_span, span_data)
             
             # Record error if present
             error = getattr(span, "error", None)
@@ -205,7 +228,7 @@ class TracciaAgentsTracingProcessor:
                 )
 
             # Record token/cost metrics if this is a generation span
-            if span_type == "generation":
+            if span_type == "generation" and not client_recorded:
                 self._record_generation_metrics(span_data, duration)
 
             # End the span at the framework's end time
@@ -465,6 +488,22 @@ class TracciaAgentsTracingProcessor:
                     response_id = getattr(response, "id", None)
                     if response_id:
                         traccia_span.set_attribute("agent.response.id", response_id)
+                    # Responses API (the Agents SDK default model): the call's model and usage are on the response
+                    model = getattr(response, "model", None)
+                    if model:
+                        traccia_span.set_attribute("llm.model", str(model))
+                    usage = getattr(response, "usage", None)
+                    if usage is not None:
+                        input_tokens = getattr(usage, "input_tokens", None)
+                        output_tokens = getattr(usage, "output_tokens", None)
+                        if input_tokens is not None:
+                            traccia_span.set_attribute("llm.usage.input_tokens", input_tokens)
+                            traccia_span.set_attribute("llm.usage.prompt_tokens", input_tokens)
+                        if output_tokens is not None:
+                            traccia_span.set_attribute("llm.usage.output_tokens", output_tokens)
+                            traccia_span.set_attribute("llm.usage.completion_tokens", output_tokens)
+                        if input_tokens is not None and output_tokens is not None:
+                            traccia_span.set_attribute("llm.usage.total_tokens", input_tokens + output_tokens)
         
         except Exception:
             # Don't break tracing on attribute errors
