@@ -108,6 +108,9 @@ class AgentStatusCache:
         # When the request behind each entry was sent (fail_mode clock): a status
         # fetched before the key was rejected no longer holds.
         self._sent_at: Dict[Any, float] = {}
+        # The last idempotency settings Traccia gave each key, kept past the TTL: when a status
+        # goes unanswered, a tool the dashboard marked idempotent is still treated as one.
+        self._last_tools: Dict[Any, Dict[str, Dict]] = {}
         self._lock = threading.Lock()
 
     def get(self, key: Any) -> Optional[Tuple[str, Optional[str], Dict[str, Dict]]]:
@@ -132,6 +135,13 @@ class AgentStatusCache:
         with self._lock:
             self._cache[key] = (time.time(), status, policy_id, dict(idempotency_tools or {}))
             self._sent_at[key] = fail_mode._now() if sent_at is None else sent_at
+            self._last_tools[key] = dict(idempotency_tools or {})
+
+    def last_tools(self, key: Any) -> Optional[Dict[str, Dict]]:
+        """The idempotency settings of the key's last answer, however old, or None."""
+        with self._lock:
+            tools = self._last_tools.get(key)
+            return dict(tools) if tools is not None else None
 
     def sent_at(self, key: Any) -> float:
         with self._lock:
@@ -357,10 +367,13 @@ def _apply_status_outcome(
     ident: fail_mode.Identity,
     policy_fail_mode: Optional[str],
     store_settings: bool = False,
+    last_tools: Optional[Dict[str, Dict]] = None,
 ) -> None:
     if outcome == "rejected":
         raise rejected_error(value)
     if outcome == "unavailable":
+        if store_settings and last_tools is not None:
+            runtime_config.store_idempotency_tools(last_tools)
         local = policy_fail_mode if policy_fail_mode is not None else gov_config.policy_fail_mode
         mode = fail_mode.resolve(ident, local)
         if mode == "open":
@@ -448,7 +461,8 @@ def check_agent_status(
         outcome, value = _inflight.run(key, lambda: _fetch_status(api_key, base_url, status_url, agent_id))
     except Exception as exc:  # pragma: no cover - _fetch_status does not raise
         outcome, value = "unavailable", f"error: {exc}"
-    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode, _store_settings)
+    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode, _store_settings,
+                          _status_cache.last_tools(key))
 
 
 async def check_agent_status_async(
@@ -479,4 +493,5 @@ async def check_agent_status_async(
         outcome, value = await _await_shared_future(future)
     except Exception as exc:  # pragma: no cover - _fetch_status does not raise
         outcome, value = "unavailable", f"error: {exc}"
-    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode, _store_settings)
+    _apply_status_outcome(outcome, value, agent_id, ident, policy_fail_mode, _store_settings,
+                          _status_cache.last_tools(key))

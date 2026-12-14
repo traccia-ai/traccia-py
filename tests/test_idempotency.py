@@ -604,3 +604,27 @@ def test_ui_key_field_the_tool_lacks_is_unkeyable(ui_server):
     assert sent["source"] == "ui" and "key" not in sent and "'order'" in sent["unkeyable"]
     assert reason == f"unkeyable: {sent['unkeyable']}"  # it ran, unkeyed
     assert ui_server.settles == []  # nothing was reserved
+
+
+def test_a_dashboard_idempotent_tool_keeps_its_settings_when_the_status_goes_unanswered(ui_server, monkeypatch):
+    # The dashboard marked the tool idempotent in an earlier answer; the next status check goes
+    # unanswered. The tool keeps the last settings Traccia gave, so it is still checked as idempotent.
+    from traccia.governance.config import gov_config
+    from traccia.governance.policy import AgentBlockedError
+
+    ui_server.tools = {"refund_r3": {}}
+
+    @traccia.govern(name="refund_r3", as_type="tool")
+    def refund(order_id):
+        return order_id
+
+    _in_run(refund, "o1", policy_fail_mode="open")
+    assert ui_server.checks[-1]["action"].get("idempotent")
+    monkeypatch.setattr(gov_config, "status_cache_ttl_seconds", 0)  # the cached answer has expired
+    ui_server.status_code = 503
+    try:
+        _in_run(refund, "o2", policy_fail_mode="open")
+    except AgentBlockedError:
+        pass
+    assert len(ui_server.gets) == 2
+    assert ui_server.checks[-1]["action"].get("idempotent")
