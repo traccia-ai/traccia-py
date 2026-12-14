@@ -44,12 +44,14 @@ def compile_string(
     required: Optional[Sequence[str]] = None,
 ) -> Tuple[str, List[str]]:
     """Substitute {{vars}}. Missing required → CompileError. Unknown extras → warn names."""
-    req = list(required) if required is not None else extract_variable_names(template)
+    template_vars = extract_variable_names(template)
+    req = list(required) if required is not None else []
+    req += [n for n in template_vars if n not in req]
     missing = [n for n in req if n not in variables or variables[n] is None]
     if missing:
         raise CompileError(f"Missing required variables: {', '.join(missing)}")
 
-    used = set(extract_variable_names(template))
+    used = set(template_vars)
     extras = [k for k in variables.keys() if k not in used]
 
     def repl(match: re.Match[str]) -> str:
