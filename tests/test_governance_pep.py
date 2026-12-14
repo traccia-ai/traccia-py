@@ -1201,6 +1201,31 @@ def test_an_unknown_downstream_key_blocks_the_call(idem_server, cause):
     assert ran == [] and len(idem_server.checks) == 1 and idem_server.settles == []
 
 
+def _raising_key_extra(to):
+    raise KeyError("tenant")
+
+
+@pytest.mark.parametrize("opts, args", [
+    pytest.param({}, (object(),), id="a class instance argument"),
+    pytest.param({}, (float("nan"),), id="a NaN argument"),
+    pytest.param({"key_extra": _raising_key_extra}, ("x@y.z",), id="a raising key_extra"),
+])
+def test_an_unkeyable_call_is_blocked_when_the_check_gets_no_answer(idem_server, opts, args):
+    # Traccia would deny it as unkeyable; without its answer, it must not run unprotected either.
+    idem_server.unreachable = True
+    ran = []
+
+    @idem_tool("send_email", **opts)
+    def send_email(to):
+        ran.append(to)
+
+    with _identity(pep_fail_mode="open"), pytest.raises(AgentBlockedError) as blocked:
+        send_email(*args)
+    assert "unkeyable" in idem_server.checks[0]["context"]["idempotency"]
+    assert "idempotency_downstream_key_unknown" in blocked.value.reasons
+    assert ran == [] and idem_server.settles == []
+
+
 def test_an_idempotent_tool_with_non_json_arguments_is_checked(idem_server):
     import dataclasses
     import enum

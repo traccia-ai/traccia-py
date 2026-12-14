@@ -427,8 +427,17 @@ def _resolve_downstream_key(
 ) -> Optional[Union[str, Unkeyable]]:
     """What ``idempotency_key()`` returns, stamped on the span: the check's per-attempt key, else
     the offline key; an unkeyable call's Unkeyable."""
-    if call_key is None or call_key.key is None:
-        return None if call_key is None else call_key.unkeyable
+    if call_key is None:
+        return None
+    if call_key.key is None:
+        if _unanswered(decision):
+            # Traccia would have denied it as unkeyable; without its answer, do not run it unkeyed.
+            raise AgentBlockedError(
+                "Policy check could not complete, and this idempotent call cannot be keyed "
+                f"({call_key.unkeyable}). Blocking instead of running it unprotected.",
+                reasons=list(decision.get("reasons") or []) + [DOWNSTREAM_KEY_UNKNOWN],
+            )
+        return call_key.unkeyable
     if _unanswered(decision) or ((decision or {}).get("obligations") or {}).get(DOWNSTREAM_KEY_UNKNOWN) is True:
         raise AgentBlockedError(
             "Policy check could not complete, so this idempotent call's downstream key is unknown. "
