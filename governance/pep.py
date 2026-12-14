@@ -20,9 +20,13 @@ from traccia.governance.idempotency import OUTCOME_COMMIT, OUTCOME_RELEASE, Outc
 from traccia.governance.policy import (
     AgentBlockedError,
     ApprovalPending,
+    CAPS,
+    CAPS_HEADER,
     GovernanceConfigError,
     IDEMPOTENCY_DENY_REASONS,
+    IDEMPOTENCY_SETTINGS,
     IdempotencyRepeat,
+    ToolSettingsReply,
     _derive_base_url,
     _http_session,
     rejected_error,
@@ -366,12 +370,16 @@ def check_policy(
     action: Dict[str, Any],
     context: Optional[Dict[str, Any]] = None,
     resource: Optional[Dict[str, Any]] = None,
+    _accept_tool_settings: bool = False,
 ) -> Dict[str, Any]:
     """POST /api/v1/policy/check. Safe to call from custom tools; @govern uses this automatically.
 
     Deny raises AgentBlockedError and a queued approval raises ApprovalPending. When
     Traccia gives no answer, the fail mode applies (see traccia.governance.fail_mode).
     A rejected API key, or a missing API key, endpoint or agent ID, always raises.
+
+    ``_accept_tool_settings`` (internal, @govern's check of a tool it sends unmarked): Traccia
+    may answer with the dashboard's settings for the tool, raised as ToolSettingsReply.
     """
     api_key, endpoint = _credentials()
     if not api_key or not endpoint:
@@ -404,7 +412,10 @@ def check_policy(
     try:
         response = _http_session.post(
             f"{base}{CHECK_PATH}",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+                **({CAPS_HEADER: CAPS} if _accept_tool_settings else {}),
+            },
             json=payload,
             timeout=2,
         )
@@ -429,6 +440,11 @@ def check_policy(
         # allow, no longer holds.
         raise rejected_error(rejected)
     fail_mode.note_answer(ident, decision, started_at)
+    settings = _tool_settings(decision) if _accept_tool_settings and decision["effect"] == "deny" else None
+    if settings is not None:
+        # Not a decision on the call: the check that follows is, so nothing goes on the span.
+        raise ToolSettingsReply(_blocked_message(decision), settings, decision_id=decision.get("id"),
+                                reasons=[IDEMPOTENCY_SETTINGS])
     _cache_budget(agent_id, decision.get("remaining_budget_usd"))
     _stamp_span(decision)
     if decision.get("would_have"):
@@ -444,6 +460,17 @@ def check_policy(
     if effect == "deny":
         raise _enrich_blocked(_blocked_error(decision), decision)
     return decision
+
+
+def _tool_settings(decision: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """The tool settings a cold-start answer carries ({name: settings}), or None."""
+    obligations = decision.get("obligations")
+    if not isinstance(obligations, dict) or obligations.get("idempotency_denied") != IDEMPOTENCY_SETTINGS:
+        return None
+    tools = obligations.get(IDEMPOTENCY_SETTINGS)
+    if not isinstance(tools, dict) or not all(isinstance(v, dict) for v in tools.values()):
+        return None
+    return tools
 
 
 def _blocked_error(decision: Dict[str, Any]) -> AgentBlockedError:

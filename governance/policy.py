@@ -43,6 +43,19 @@ IDEMPOTENCY_IN_FLIGHT = "idempotency_in_flight"
 IDEMPOTENCY_DENY_REASONS = (IDEMPOTENCY_REPEAT, IDEMPOTENCY_UNCONFIRMED, IDEMPOTENCY_IN_FLIGHT)
 
 
+IDEMPOTENCY_SETTINGS = "idempotency_settings"
+
+
+class ToolSettingsReply(AgentBlockedError):
+    """A cold start: Traccia answered a tool sent unmarked with the dashboard's settings for it
+    (``tools``: {name: settings}), because the SDK had none yet. @govern keys the call with them
+    and checks again; anywhere else it is a block, so a call never runs without its key."""
+
+    def __init__(self, message: str, tools: Dict[str, Dict[str, Any]], **kwargs: Any):
+        super().__init__(message, **kwargs)
+        self.tools = tools
+
+
 class IdempotencyRepeat(AgentBlockedError):
     """An idempotent tool was denied as a repeat of a call with the same key.
 

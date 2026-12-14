@@ -87,6 +87,43 @@ def _leads_to(attr: Any, wrapper: Any, depth: int = 8) -> bool:
     return False
 
 
+def _keep_tool_settings(tools: Dict[str, Dict[str, Any]]) -> None:
+    """Keep settings a cold-start check sent for the rest of the run (no-op outside a run)."""
+    from traccia import runtime_config
+
+    runtime_config.store_idempotency_tools({**runtime_config.idempotency_tools(), **tools})
+
+
+@contextlib.contextmanager
+def _cold_start_retry(make: Callable[[Optional[Dict[str, Dict[str, Any]]]], Any]) -> Any:
+    """Enter ``make(None)``, the governed call. When its check answers with the dashboard's
+    settings for the tool (a cold start), enter ``make(settings)`` instead, once: the call is keyed
+    with them and checked again. Only entering is retried, never the tool's body."""
+    from traccia.governance.policy import ToolSettingsReply
+
+    with contextlib.ExitStack() as stack:
+        try:
+            call = stack.enter_context(make(None))
+        except ToolSettingsReply as reply:
+            _keep_tool_settings(reply.tools)
+            call = stack.enter_context(make(reply.tools))
+        yield call
+
+
+@contextlib.asynccontextmanager
+async def _async_cold_start_retry(make: Callable[[Optional[Dict[str, Dict[str, Any]]]], Any]) -> Any:
+    """_cold_start_retry() for an async tool."""
+    from traccia.governance.policy import ToolSettingsReply
+
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            call = await stack.enter_async_context(make(None))
+        except ToolSettingsReply as reply:
+            _keep_tool_settings(reply.tools)
+            call = await stack.enter_async_context(make(reply.tools))
+        yield call
+
+
 def _tool_arguments(bound: inspect.BoundArguments, receiver: Optional[str]) -> Dict[str, Any]:
     """A tool's arguments, less a leading ``self``/``cls``, as checks and keys see them."""
     return {k: v for k, v in bound.arguments.items() if k != receiver}
@@ -369,16 +406,17 @@ def observe(
 
         def _tool_call(
             bound: inspect.BoundArguments, arguments: Dict[str, Any], span: Any, passed: frozenset,
-            is_async: bool = False,
+            is_async: bool = False, received: Optional[Dict[str, Dict[str, Any]]] = None,
         ) -> Any:
             """The governed call's context manager, under the code spec with the current run's
-            dashboard settings applied. Only a tool marked in code refuses a returned generator."""
+            dashboard settings applied, or ``received`` (the settings a cold-start check sent).
+            Only a tool marked in code refuses a returned generator."""
             from traccia import runtime_config
             from traccia.governance.idempotency import (
                 Unkeyable, coerce_key_types, effective_spec, missing_ui_key_field, ui_settings)
             from traccia.governance.pep import async_governed_tool_call, governed_tool_call
 
-            tools = runtime_config.idempotency_tools()
+            tools = runtime_config.idempotency_tools() if received is None else received
             ui = ui_settings(tools, span_name) if tools else None
             call_spec, source = effective_spec(spec, ui, func, span_name)
             key_arguments = None
@@ -410,7 +448,9 @@ def observe(
                     key_arguments = missing_ui_key_field(call_spec, key_arguments) or key_arguments
             governed = async_governed_tool_call if is_async else governed_tool_call
             return governed(span_name, arguments, call_spec, key_arguments=key_arguments, bound_args=bound,
-                            idempotency_source=source, idempotency_in_code=spec is not None)
+                            idempotency_source=source, idempotency_in_code=spec is not None,
+                            # Asked once, for a call sent unmarked: the retry never asks again.
+                            accept_tool_settings=received is None and call_spec is None)
 
         is_coro = inspect.iscoroutinefunction(func)
 
@@ -445,7 +485,10 @@ def observe(
                 try:
                     # Per call: the class a method is called through can gain the tool later.
                     arguments = _tool_arguments(bound, receiver_of(bound)) if inferred_type == "tool" else None
-                    tool_cm = _tool_call(bound, arguments, span, passed) if inferred_type == "tool" else contextlib.nullcontext()
+                    tool_cm = (
+                        _cold_start_retry(lambda received: _tool_call(bound, arguments, span, passed, received=received))
+                        if inferred_type == "tool" else contextlib.nullcontext()
+                    )
                     with tool_cm as call:
                         result = func(*args, **kwargs)
                         _refuse_generator(spec, result)
@@ -509,7 +552,11 @@ def observe(
             async with tracer.start_as_current_span(span_name, attributes=span_attrs) as span:
                 try:
                     arguments = _tool_arguments(bound, receiver_of(bound)) if inferred_type == "tool" else None
-                    tool_cm = _tool_call(bound, arguments, span, passed, is_async=True) if inferred_type == "tool" else _async_null()
+                    tool_cm = (
+                        _async_cold_start_retry(
+                            lambda received: _tool_call(bound, arguments, span, passed, is_async=True, received=received))
+                        if inferred_type == "tool" else _async_null()
+                    )
                     async with tool_cm as call:
                         result = await func(*args, **kwargs)
                         _refuse_generator(spec, result)

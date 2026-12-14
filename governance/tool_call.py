@@ -46,6 +46,7 @@ def enforce_tool_call(
     idempotency_scope: str = "agent",
     idempotency_source: str = "code",
     idempotency_in_code: bool = False,
+    _accept_tool_settings: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Check a tool call. ``idempotency`` ({"key": ...} or {"unkeyable": reason}) marks it idempotent;
     ``idempotency_source`` is "code" or "ui"; ``idempotency_in_code``: marked idempotent in code,
@@ -68,7 +69,7 @@ def enforce_tool_call(
             context["idempotency"]["in_code"] = True
         if idempotency_scope == "workspace":
             action["idempotency_scope"] = "workspace"
-    return pep.check_policy(action=action, context=context)
+    return pep.check_policy(action=action, context=context, _accept_tool_settings=_accept_tool_settings)
 
 
 class CallKey(NamedTuple):
@@ -210,12 +211,13 @@ def _check_tool(
     spec: Optional[IdempotencySpec],
     source: str = "code",
     in_code: bool = False,
+    accept_tool_settings: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[pep.SettleTarget]]:
     target = pep.settle_target()
     scope = spec.scope if spec is not None else "agent"
     decision = enforce_tool_call(
         name, arguments, idempotency=wire, idempotency_scope=scope, idempotency_source=source,
-        idempotency_in_code=in_code,
+        idempotency_in_code=in_code, _accept_tool_settings=accept_tool_settings and wire is None,
     )
     return decision, target
 
@@ -245,12 +247,15 @@ def governed_tool_call(
     bound_args: Optional[inspect.BoundArguments] = None,
     idempotency_source: str = "code",
     idempotency_in_code: bool = False,
+    accept_tool_settings: bool = False,
 ) -> Iterator["ToolCallSettle"]:
     """Check a tool call, run the block, then settle what the check reserved.
 
     With a ``spec`` the downstream key is bound for ``traccia.idempotency_key()``, even with checks
     off. Success commits; an exception settles by ``_failure_outcome`` and is re-raised.
     Yields a ToolCallSettle: a sync tool that returned an awaitable passes it to ``defer()``.
+    ``accept_tool_settings``: a call sent unmarked may get the dashboard's settings for its tool
+    (ToolSettingsReply, raised before the block runs).
     """
     call_key, wire, wait_s = _prepare(spec, arguments, key_arguments, bound_args)
     if wait_s > 0 and _on_event_loop_thread():
@@ -261,7 +266,7 @@ def governed_tool_call(
         while True:
             try:
                 decision, target = _check_tool(
-                    name, arguments, wire_now, spec, idempotency_source, idempotency_in_code)
+                    name, arguments, wire_now, spec, idempotency_source, idempotency_in_code, accept_tool_settings)
                 break
             except IdempotencyRepeat as exc:
                 pause = _next_pause(exc, pauses)
@@ -518,6 +523,7 @@ async def async_governed_tool_call(
     bound_args: Optional[inspect.BoundArguments] = None,
     idempotency_source: str = "code",
     idempotency_in_code: bool = False,
+    accept_tool_settings: bool = False,
 ) -> AsyncIterator["ToolCallSettle"]:
     """governed_tool_call() for an async tool: the check and settle run on a worker thread and are
     awaited. A tool cancelled during its check abandons what it reserved once the check returns."""
@@ -529,7 +535,7 @@ async def async_governed_tool_call(
             try:
                 decision, target = await pep.run_off_loop(
                     _check_tool, name, arguments, wire_now, spec, idempotency_source, idempotency_in_code,
-                    if_cancelled=_abandon_late_check,
+                    accept_tool_settings, if_cancelled=_abandon_late_check,
                 )
                 break
             except IdempotencyRepeat as exc:

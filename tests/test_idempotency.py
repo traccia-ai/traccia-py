@@ -4,6 +4,7 @@ The shared vector file pins the keys both SDKs derive; the tests here cover what
 Python-only values, reasons, the key accessor and is_unconfirmed().
 """
 
+import asyncio
 import dataclasses
 import enum
 import functools
@@ -363,11 +364,14 @@ UI_KEY, UI_ENDPOINT = "key", "https://app.traccia.ai/v1/traces"
 
 class _UiServer:
     """Traccia whose status answer carries ``tools`` (or ``tools_by_agent[agent]``) as
-    ``idempotency_tools``; a check allows and reserves any key it is sent."""
+    ``idempotency_tools``; a check allows and reserves any key it is sent. Like the dashboard, a
+    check of a tool ``cold_tools`` lists, sent unmarked by an SDK with the idempotency_tools
+    capability, is answered with that tool's settings."""
 
     def __init__(self):
-        self.tools, self.tools_by_agent, self.status_code = {}, {}, 200
-        self.gets, self.checks, self.settles = [], [], []
+        self.tools, self.tools_by_agent, self.status_code, self.cold_tools = {}, {}, 200, {}
+        self.always_settings = False  # a broken server: every check of a cold tool gets settings
+        self.gets, self.checks, self.settles, self.check_caps = [], [], [], []
 
     def get(self, url, headers=None, timeout=None):
         self.gets.append({"url": url, "headers": dict(headers or {})})
@@ -378,6 +382,15 @@ class _UiServer:
     def post(self, url, headers=None, json=None, timeout=None):
         if url.endswith("/check"):
             self.checks.append(json)
+            caps = (headers or {}).get("X-Traccia-Caps")
+            self.check_caps.append(caps)
+            name = json["action"]["name"]
+            asked = caps == "idempotency_tools" and not json["action"].get("idempotent")
+            if name in self.cold_tools and (asked or self.always_settings):
+                return _response(200, {
+                    "id": "s", "effect": "deny", "would_have": False, "reasons": ["idempotency_settings"],
+                    "obligations": {"idempotency_denied": "idempotency_settings",
+                                    "idempotency_settings": {name: self.cold_tools[name]}}})
             idem = (json.get("context") or {}).get("idempotency") or {}
             obligations = {"idempotency": {"key": idem["key"], "token": "t", "window_s": 3600}} if idem.get("key") else {}
             return _response(200, {"id": "d", "effect": "allow", "would_have": False, "reasons": [],
@@ -644,3 +657,104 @@ def test_a_dashboard_idempotent_tool_keys_only_the_arguments_passed(ui_server):
         derive_key("a1", "refund", {"order_id": "o1"}),
         derive_key("a1", "refund", {"order_id": "o1", "currency": "usd"}),
     ]
+
+
+# --- cold start: the check answers a listed tool sent unmarked with its settings ----------------
+
+
+def _cold(ui_server, settings):
+    ui_server.status_code = 503  # no settings from the status: a cold start
+    ui_server.cold_tools = {"refund": settings}
+
+
+def _refund_tool():
+    @traccia.govern(name="refund", as_type="tool")
+    def refund(order_id, amount=1):
+        return _key_or_reason()
+
+    return refund
+
+
+def test_a_cold_start_keys_the_call_with_the_settings_the_check_sends(ui_server):
+    _cold(ui_server, {"key_fields": ["order_id"]})
+    key = _in_run(_refund_tool(), "o1", amount=5, policy_fail_mode="open")
+    warm = derive_key("a1", "refund", {"order_id": "o1", "amount": 5}, ["order_id"])
+    first, second = ui_server.checks
+    assert "idempotent" not in first["action"] and ui_server.check_caps[0] == "idempotency_tools"
+    assert second["action"]["idempotent"] is True and ui_server.check_caps[1] is None
+    assert second["context"]["idempotency"]["key"] == warm  # the key a warm process sends
+    assert second["context"]["idempotency"]["source"] == "ui" and "recheck" not in second["context"]["idempotency"]
+    assert key.startswith("idk1_") and ui_server.outcomes() == ["commit"]
+
+
+def test_a_cold_start_keeps_the_settings_for_the_rest_of_the_run(ui_server):
+    _cold(ui_server, {})
+    refund = _refund_tool()
+
+    @traccia.govern(agent_id="a1", name="run", policy_fail_mode="open")
+    def run():
+        return refund("o1"), refund("o2")
+
+    run()
+    assert [bool(c["action"].get("idempotent")) for c in ui_server.checks] == [False, True, True]
+
+
+def test_a_cold_start_async_tool_keys_the_call_alike(ui_server):
+    _cold(ui_server, {"key_fields": ["order_id"]})
+
+    @traccia.govern(name="refund", as_type="tool")
+    async def refund(order_id):
+        return _key_or_reason()
+
+    @traccia.govern(agent_id="a1", name="run", policy_fail_mode="open")
+    async def run():
+        return await refund("o1")
+
+    asyncio.run(run())
+    assert ui_server.idempotency()[-1]["key"] == derive_key("a1", "refund", {"order_id": "o1"}, ["order_id"])
+
+
+def test_a_cold_start_call_the_settings_cannot_key_is_checked_as_unkeyable(ui_server):
+    _cold(ui_server, {"key_fields": ["order_ref"]})
+    reason = _in_run(_refund_tool(), "o1", policy_fail_mode="open")
+    sent = ui_server.idempotency()[-1]
+    assert "order_ref" in sent["unkeyable"] and reason == f"unkeyable: {sent['unkeyable']}"
+
+
+def test_a_raw_policy_check_never_asks_for_settings(ui_server):
+    from traccia.governance.pep import check_policy
+
+    with traccia.runtime_config.run_identity(agent_id="a1"):
+        check_policy(action={"type": "tool_call", "name": "refund"})
+    assert ui_server.check_caps == [None]
+
+
+def test_a_cold_start_leaves_only_the_real_decision_on_the_span(ui_server):
+    from traccia.context import get_current_span
+
+    _cold(ui_server, {})
+
+    @traccia.govern(name="refund", as_type="tool")
+    def refund(order_id):
+        return dict(get_current_span().attributes)
+
+    attrs = _in_run(refund, "o1", policy_fail_mode="open")
+    assert attrs["traccia.policy.decision_id"] == "d" and attrs["traccia.policy.effect"] == "allow"
+    assert "traccia.policy.reason" not in attrs  # not the settings answer's reason
+
+
+def test_a_cold_start_asks_for_settings_once(ui_server):
+    _cold(ui_server, {})
+    ui_server.always_settings = True
+    ran = []
+
+    @traccia.govern(name="refund", as_type="tool")
+    def refund(order_id):
+        ran.append(order_id)
+
+    from traccia.governance.policy import AgentBlockedError, ToolSettingsReply
+
+    with pytest.raises(AgentBlockedError) as blocked:
+        _in_run(refund, "o1", policy_fail_mode="open")
+    assert not isinstance(blocked.value, ToolSettingsReply)
+    assert len(ui_server.checks) == 2 and ran == []
