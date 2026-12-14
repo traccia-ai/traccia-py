@@ -67,7 +67,7 @@ def _numpy():
 def test_vector_file():
     """The file is shared with the Node SDK; both pin the same LF-normalised hash."""
     digest = hashlib.sha256(VECTOR_FILE.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    assert digest == "1f3a6f91c43c41c09417d92f3fb39895db4911cb8477f4fd9f24144098c08607"
+    assert digest == "5915428dcaa5d5905402024f03d0e5a89ab9907a3d93fa70a4fc4893e6c6a21d"
     assert VECTORS["version"] == 1
     names = [c["name"] for c in CASES]
     assert len(names) == len(set(names))

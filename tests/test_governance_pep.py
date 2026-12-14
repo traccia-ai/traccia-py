@@ -1408,10 +1408,11 @@ _SHARED_CALLS = json.loads(
 @pytest.mark.parametrize("case", _SHARED_CALLS, ids=[c["name"] for c in _SHARED_CALLS])
 def test_shared_call_vectors(idem_server, case):
     # The calls shared with the Node SDK: a call keys the arguments it passed, None left out, so a
-    # Python tool called with keyword arguments and a Node tool called with one object key alike.
+    # Python tool called with keyword arguments and a Node tool called with one object key alike,
+    # and positional calls key alike when the Node tool names its parameters with argNames.
     import inspect
 
-    def tool_fn(**kwargs):
+    def tool_fn(*args, **kwargs):
         return idempotency_key()
 
     tool_fn.__signature__ = inspect.Signature([
@@ -1422,7 +1423,10 @@ def test_shared_call_vectors(idem_server, case):
     opts = {"key_fields": case["key_fields"]} if "key_fields" in case else {}
     tool = idem_tool(case["tool"], **opts)(tool_fn)
     with _identity():
-        tool(**case["passed"])
+        if "positional" in case:
+            tool(*case["positional"])
+        else:
+            tool(**case["passed"])
     assert [c["context"]["idempotency"]["key"] for c in idem_server.checks] == [
         derive_key("a1", case["tool"], case["keyed"])]
 

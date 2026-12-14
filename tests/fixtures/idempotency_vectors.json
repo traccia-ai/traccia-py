@@ -344,6 +344,35 @@
       "key_fields": ["order_id", "currency?"],
       "passed": {"order_id": "o1", "note": "n"},
       "keyed": {"order_id": "o1"}
+    },
+    {
+      "name": "positional",
+      "tool": "transfer",
+      "params": [{"name": "account"}, {"name": "amount"}, {"name": "memo", "default": null}],
+      "positional": ["A", 10],
+      "keyed": {"account": "A", "amount": 10}
+    },
+    {
+      "name": "positional_null",
+      "tool": "transfer",
+      "params": [{"name": "account"}, {"name": "amount"}, {"name": "memo", "default": null}],
+      "positional": ["A", 10, null],
+      "keyed": {"account": "A", "amount": 10}
+    },
+    {
+      "name": "positional_all",
+      "tool": "transfer",
+      "params": [{"name": "account"}, {"name": "amount"}, {"name": "memo", "default": null}],
+      "positional": ["A", 10, "rent"],
+      "keyed": {"account": "A", "amount": 10, "memo": "rent"}
+    },
+    {
+      "name": "positional_key_fields",
+      "tool": "transfer",
+      "params": [{"name": "account"}, {"name": "amount"}, {"name": "memo", "default": null}],
+      "key_fields": ["account"],
+      "positional": ["A", 10],
+      "keyed": {"account": "A"}
     }
   ]
 }
