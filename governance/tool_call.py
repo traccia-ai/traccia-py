@@ -518,7 +518,7 @@ async def async_governed_tool_call(
     bound_args: Optional[inspect.BoundArguments] = None,
     idempotency_source: str = "code",
     idempotency_in_code: bool = False,
-) -> AsyncIterator[None]:
+) -> AsyncIterator["ToolCallSettle"]:
     """governed_tool_call() for an async tool: the check and settle run on a worker thread and are
     awaited. A tool cancelled during its check abandons what it reserved once the check returns."""
     call_key, wire, wait_s = _prepare(spec, arguments, key_arguments, bound_args)
@@ -541,13 +541,15 @@ async def async_governed_tool_call(
     else:
         decision, target = None, None  # no check, so no I/O: stay on the loop
     downstream_key = _resolve_downstream_key(call_key, decision)
+    call = ToolCallSettle(decision, target, downstream_key, spec)
     try:
         with _active(call_key), bound_key(downstream_key):
-            yield
+            yield call
     except BaseException as exc:
         await _settle_tool_off_loop(decision, target, _settle_outcome(exc, spec))
         raise
-    await _settle_tool_off_loop(decision, target, OUTCOME_COMMIT)
+    if not call._deferred:
+        await _settle_tool_off_loop(decision, target, OUTCOME_COMMIT)
 
 
 def _settle_quietly(

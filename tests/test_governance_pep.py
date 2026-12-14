@@ -2031,3 +2031,26 @@ def test_only_a_tools_own_definite_failure_releases_it(idem_server, is_async, ou
         asyncio.run(checkout("o1")) if is_async else checkout("o1")
     assert _outcomes(idem_server) == ["release", outer_outcome]
 
+
+def test_an_async_tool_that_returns_a_task_settles_when_the_task_ends(idem_server):
+    # An async def tool that returns a task has not finished its work when it returns: the settle
+    # waits for the task, so a task that fails is not committed.
+    from traccia.governance.pep import flush_pending_settles
+
+    async def work():
+        await asyncio.sleep(0)
+        raise TimeoutError("read timed out")
+
+    @idem_tool("charge")
+    async def charge(order_id):
+        return asyncio.ensure_future(work())
+
+    async def main():
+        with _identity():
+            task = await charge("o1")
+            with pytest.raises(TimeoutError):
+                await task
+
+    asyncio.run(main())
+    flush_pending_settles()
+    assert _outcomes(idem_server) == ["unconfirmed"]

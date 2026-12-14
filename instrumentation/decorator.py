@@ -514,9 +514,14 @@ def observe(
                 try:
                     arguments = _tool_arguments(bound, receiver_of(bound)) if inferred_type == "tool" else None
                     tool_cm = _tool_call(bound, arguments, span, is_async=True) if inferred_type == "tool" else _async_null()
-                    async with tool_cm:
+                    async with tool_cm as call:
                         result = await func(*args, **kwargs)
                         _refuse_generator(spec, result)
+                        if call is not None and (inspect.isawaitable(result) or isinstance(result, concurrent.futures.Future)):
+                            # An async def that returned a task, coroutine or future: settle when it ends.
+                            pending = call.defer(result)
+                            if pending is not result:
+                                return pending  # no result yet to remember or stamp
                     if inferred_type == "tool":
                         from traccia.governance.pep import remember_tool_result
 
