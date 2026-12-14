@@ -7,6 +7,7 @@ import random
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from traccia import client_config
 from traccia.prompts.cache import PromptCache
 from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime
 from traccia.prompts.compile import CompileError
@@ -19,6 +20,7 @@ _cache = PromptCache(ttl_seconds=_DEFAULT_TTL_S)
 _cache_ttl_s = _DEFAULT_TTL_S
 _prompt_api_base: Optional[str] = None
 _fetch_impl: Callable[..., Tuple[Dict[str, Any], Optional[str]]] = fetch_prompt_runtime
+_cache_backend: Optional[Tuple[Optional[str], Optional[client_config.ClientConfig]]] = None
 
 
 def configure_prompts(
@@ -37,6 +39,15 @@ def configure_prompts(
 
 def get_prompt_api_base() -> Optional[str]:
     return _prompt_api_base
+
+
+def _drop_cache_on_backend_change() -> None:
+    """Keys carry no backend identity, so a new key/endpoint/base must start cold."""
+    global _cache_backend
+    backend = (_prompt_api_base, client_config.get_client_config())
+    if backend != _cache_backend:
+        _cache.clear()
+        _cache_backend = backend
 
 
 def reset_prompt_cache() -> None:
@@ -80,6 +91,7 @@ def load_prompt(
     else:
         resolved_label = label
 
+    _drop_cache_on_backend_change()
     key = _cache.make_key(name, label=resolved_label, version=version)
 
     def do_fetch() -> Tuple[Dict[str, Any], Optional[str]]:

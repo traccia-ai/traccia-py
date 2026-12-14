@@ -214,3 +214,31 @@ def test_compile_does_not_warn_for_a_used_variable_missing_from_declared():
         assert prompt.compile(name="Ada", extra="X") == "Hi Ada and X"
 
     assert [str(w.message) for w in caught] == []
+
+
+def test_cache_is_not_reused_after_backend_change():
+    """Switching workspace/endpoint in init() must not serve the old backend's prompt."""
+    from traccia import client_config
+
+    def fake_fetch(name, **kwargs):
+        endpoint = client_config.get_client_config().endpoint
+        return {
+            "name": name,
+            "type": "text",
+            "version": 1,
+            "version_id": "v1",
+            "label": "production",
+            "body": {"text": f"from {endpoint}"},
+        }, None
+
+    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
+    try:
+        client_config.set_client_config("key-a", "https://a.example/v1/traces")
+        first = load_prompt("greeting")
+        client_config.set_client_config("key-b", "https://b.example/v1/traces")
+        second = load_prompt("greeting")
+    finally:
+        client_config.clear_client_config()
+
+    assert first.compile() == "from https://a.example/v1/traces"
+    assert second.compile() == "from https://b.example/v1/traces"
