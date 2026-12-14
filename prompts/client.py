@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode, urlparse
@@ -25,24 +26,17 @@ def derive_base_url(traces_endpoint: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def resolve_credentials(
+def _resolve_backend(
     *,
     api_key: Optional[str] = None,
     endpoint: Optional[str] = None,
     prompt_api_base: Optional[str] = None,
-) -> Tuple[str, str]:
-    """Return (api_key, base_url) from args, init(), env, or SDK config.
-
-    Prefer prompt_api_base / TRACCIA_PROMPT_API_BASE when set; otherwise derive from the traces endpoint.
-    """
+) -> Tuple[Optional[str], str]:
+    """Return (api_key or None, base_url) without raising when no key is set."""
     import os
 
     key, traces = client_config.resolve_credentials(api_key=api_key, endpoint=endpoint)
     traces = traces or DEFAULT_OTLP_TRACE_ENDPOINT
-    if not key:
-        raise PromptFetchError(
-            "Traccia API key not found. Call init(api_key=...) or set TRACCIA_API_KEY before load_prompt."
-        )
 
     base = prompt_api_base
     if not base:
@@ -56,7 +50,48 @@ def resolve_credentials(
         base = os.environ.get("TRACCIA_PROMPT_API_BASE")
     if not base:
         base = derive_base_url(traces)
-    return key, str(base).rstrip("/")
+    return key or None, str(base).rstrip("/")
+
+
+def resolve_credentials(
+    *,
+    api_key: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    prompt_api_base: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Return (api_key, base_url) from args, init(), env, or SDK config.
+
+    Prefer prompt_api_base / TRACCIA_PROMPT_API_BASE when set; otherwise derive from the traces endpoint.
+    """
+    key, base = _resolve_backend(
+        api_key=api_key, endpoint=endpoint, prompt_api_base=prompt_api_base
+    )
+    if not key:
+        raise PromptFetchError(
+            "Traccia API key not found. Call init(api_key=...) or set TRACCIA_API_KEY before load_prompt."
+        )
+    return key, base
+
+
+def key_fingerprint(api_key: Optional[str]) -> str:
+    """Short, one-way fingerprint of an API key, safe to keep in memory or logs."""
+    if not api_key:
+        return "-"
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+def resolve_backend_identity() -> Tuple[Optional[str], str, str]:
+    """Return (api_key, base_url, namespace) for the backend load_prompt would call now.
+
+    The namespace is "<base_url>|<key fingerprint>": the API key selects the
+    workspace, the base URL the server. It holds no plaintext credential.
+    Never raises: a missing key or unreadable config gives a namespace of its own.
+    """
+    try:
+        key, base = _resolve_backend()
+    except Exception:
+        return None, "", "?|-"
+    return key, base, f"{base}|{key_fingerprint(key)}"
 
 
 def fetch_prompt_runtime(
