@@ -1363,10 +1363,13 @@ _LOOKUP_TYPES = {"customer": "string", "page": "number"}
 
 
 @pytest.mark.parametrize("fn, name, opts, args, kwargs, material", [
-    # Node has no parameter defaults: an argument left at its default keys as if left out
+    # The arguments the call passed, as Node keys its one object: a default left out is not keyed,
+    # one passed is, whatever its value
     pytest.param(k_refund, "refund", {}, ("o1",), {}, {"order_id": "o1"}, id="defaults left out"),
-    pytest.param(k_refund, "refund", {}, ("o1",), {"currency": "usd", "retries": 0}, {"order_id": "o1"},
-                 id="defaults passed"),
+    pytest.param(k_refund, "refund", {}, ("o1",), {"currency": "usd", "retries": 0},
+                 {"order_id": "o1", "currency": "usd", "retries": 0}, id="defaults passed are keyed"),
+    pytest.param(k_refund, "refund", {}, ("o1",), {"currency": None}, {"order_id": "o1"},
+                 id="an explicit None is left out"),
     pytest.param(k_refund, "refund", {}, ("o1",), {"currency": "eur"}, {"order_id": "o1", "currency": "eur"},
                  id="a value other than the default"),
     pytest.param(k_notify, "notify", {}, ("x@y.z",), {}, {"to": "x@y.z"}, id="a sentinel default"),
@@ -1381,8 +1384,10 @@ _LOOKUP_TYPES = {"customer": "string", "page": "number"}
     pytest.param(k_hinted, "lookup", {}, (42,), {}, {"customer": 42}, id="type hints do not coerce"),
     pytest.param(k_issue_refund, "issue_refund", {"key_types": _REFUND_TYPES}, (123, "10.50", "true"), {},
                  {"order_id": "123", "amount": Decimal("10.5"), "refund_all": True}, id="key_types on drifting types"),
-    pytest.param(k_publish, "publish", {"key_types": {"version": "string"}}, ("d", 1), {}, {"doc": "d"},
-                 id="key_types leave out a default they convert"),
+    pytest.param(k_publish, "publish", {"key_types": {"version": "string"}}, ("d", 1), {}, {"doc": "d", "version": "1"},
+                 id="key_types convert a passed default"),
+    pytest.param(k_publish, "publish", {"key_types": {"version": "string"}}, ("d",), {}, {"doc": "d"},
+                 id="key_types leave a default left out alone"),
     pytest.param(k_send_email, "send_email", {"key_fields": ["to", "cc?", "template"]}, ("x@y.z",), {}, {"to": "x@y.z"},
                  id="an optional key field left out"),
 ])
@@ -1393,6 +1398,33 @@ def test_keying_through_the_decorator(idem_server, fn, name, opts, args, kwargs,
     call_key = derive_key("a1", name, material)
     assert key == _keyed(call_key)
     assert [c["context"]["idempotency"]["key"] for c in idem_server.checks] == ([call_key] if pep else [])
+
+
+_SHARED_CALLS = json.loads(
+    (__import__("pathlib").Path(__file__).parent / "fixtures" / "idempotency_vectors.json").read_text(encoding="utf-8")
+)["calls"]
+
+
+@pytest.mark.parametrize("case", _SHARED_CALLS, ids=[c["name"] for c in _SHARED_CALLS])
+def test_shared_call_vectors(idem_server, case):
+    # The calls shared with the Node SDK: a call keys the arguments it passed, None left out, so a
+    # Python tool called with keyword arguments and a Node tool called with one object key alike.
+    import inspect
+
+    def tool_fn(**kwargs):
+        return idempotency_key()
+
+    tool_fn.__signature__ = inspect.Signature([
+        inspect.Parameter(p["name"], inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          **({"default": p["default"]} if "default" in p else {}))
+        for p in case["params"]
+    ])
+    opts = {"key_fields": case["key_fields"]} if "key_fields" in case else {}
+    tool = idem_tool(case["tool"], **opts)(tool_fn)
+    with _identity():
+        tool(**case["passed"])
+    assert [c["context"]["idempotency"]["key"] for c in idem_server.checks] == [
+        derive_key("a1", case["tool"], case["keyed"])]
 
 
 def file_ticket_for_test(cls, title):  # a plain function whose first parameter is data

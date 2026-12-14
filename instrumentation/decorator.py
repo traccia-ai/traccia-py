@@ -109,7 +109,7 @@ def _build_idempotency_spec(
 ) -> Optional[IdempotencySpec]:
     """Validate the idempotency options when the tool is decorated and build its spec (None when
     not idempotent). Type hints are never read: Node has none, so keys would differ."""
-    from traccia.governance.idempotency import KEY_TYPES, IdempotencySpec, coerce_key_types, fixed_default_forms
+    from traccia.governance.idempotency import KEY_TYPES, IdempotencySpec
 
     if key_fields is None:
         fields = None
@@ -192,14 +192,6 @@ def _build_idempotency_spec(
             raise ValueError(f"key_types: unknown parameter '{field}'")
         resolved_types[field] = kind
 
-    defaults = {
-        p.name: p.default
-        for p in (params.values() if params is not None else ())
-        if p.default is not inspect.Parameter.empty
-        and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    }
-    # Converted too, so a default key_types turns into text still equals itself.
-    defaults = coerce_key_types(defaults, resolved_types)
     wait = {} if in_flight_wait_s is None else {"in_flight_wait_s": float(in_flight_wait_s)}
     return IdempotencySpec(
         name=name,
@@ -207,8 +199,6 @@ def _build_idempotency_spec(
         var_keyword=var_keyword,
         scope=scope,
         key_types=resolved_types,
-        defaults=defaults,
-        default_forms=fixed_default_forms(defaults),
         unconfirmed_types=unconfirmed_types,
         release_types=release_types,
         release_unconfirmed=release_unconfirmed,
@@ -378,13 +368,14 @@ def observe(
             return late_receiver if attached else None
 
         def _tool_call(
-            bound: inspect.BoundArguments, arguments: Dict[str, Any], span: Any, is_async: bool = False
+            bound: inspect.BoundArguments, arguments: Dict[str, Any], span: Any, passed: frozenset,
+            is_async: bool = False,
         ) -> Any:
             """The governed call's context manager, under the code spec with the current run's
             dashboard settings applied. Only a tool marked in code refuses a returned generator."""
             from traccia import runtime_config
             from traccia.governance.idempotency import (
-                Unkeyable, coerce_key_types, drop_defaults, effective_spec, missing_ui_key_field, ui_settings)
+                Unkeyable, coerce_key_types, effective_spec, missing_ui_key_field, ui_settings)
             from traccia.governance.pep import async_governed_tool_call, governed_tool_call
 
             tools = runtime_config.idempotency_tools()
@@ -410,9 +401,12 @@ def observe(
                         f"**{var_keyword} entry '{clash[0]}' has the same name as a parameter")
                 else:
                     merged.update(extra_kwargs)
-                    # key_types first, then arguments left at their default are dropped.
-                    key_arguments = drop_defaults(
-                        coerce_key_types(merged, call_spec.key_types), call_spec.defaults, call_spec.default_forms)
+                    # The arguments the call passed, as Node keys its one object: a default the call
+                    # left out keys as None (dropped, but still a given key field), a passed one as is.
+                    key_arguments = coerce_key_types(
+                        {k: (v if k in passed or k in extra_kwargs else None) for k, v in merged.items()},
+                        call_spec.key_types,
+                    )
                     key_arguments = missing_ui_key_field(call_spec, key_arguments) or key_arguments
             governed = async_governed_tool_call if is_async else governed_tool_call
             return governed(span_name, arguments, call_spec, key_arguments=key_arguments, bound_args=bound,
@@ -424,6 +418,7 @@ def observe(
         def sync_wrapper(*args, **kwargs):
             tracer = _get_tracer(func.__module__ or "default")
             bound = _bind(inspect.signature(func), spec, args, kwargs)
+            passed = frozenset(bound.arguments)  # before defaults: only these are keyed
             bound.apply_defaults()
 
             span_attrs = dict(attributes or {})
@@ -450,7 +445,7 @@ def observe(
                 try:
                     # Per call: the class a method is called through can gain the tool later.
                     arguments = _tool_arguments(bound, receiver_of(bound)) if inferred_type == "tool" else None
-                    tool_cm = _tool_call(bound, arguments, span) if inferred_type == "tool" else contextlib.nullcontext()
+                    tool_cm = _tool_call(bound, arguments, span, passed) if inferred_type == "tool" else contextlib.nullcontext()
                     with tool_cm as call:
                         result = func(*args, **kwargs)
                         _refuse_generator(spec, result)
@@ -488,6 +483,7 @@ def observe(
         async def async_wrapper(*args, **kwargs):
             tracer = _get_tracer(func.__module__ or "default")
             bound = _bind(inspect.signature(func), spec, args, kwargs)
+            passed = frozenset(bound.arguments)  # before defaults: only these are keyed
             bound.apply_defaults()
 
             span_attrs = dict(attributes or {})
@@ -513,7 +509,7 @@ def observe(
             async with tracer.start_as_current_span(span_name, attributes=span_attrs) as span:
                 try:
                     arguments = _tool_arguments(bound, receiver_of(bound)) if inferred_type == "tool" else None
-                    tool_cm = _tool_call(bound, arguments, span, is_async=True) if inferred_type == "tool" else _async_null()
+                    tool_cm = _tool_call(bound, arguments, span, passed, is_async=True) if inferred_type == "tool" else _async_null()
                     async with tool_cm as call:
                         result = await func(*args, **kwargs)
                         _refuse_generator(spec, result)

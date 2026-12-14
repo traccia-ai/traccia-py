@@ -300,5 +300,50 @@
       "key_types": {"a": "number", "b": "number"},
       "canonical": "{\"agent\":\"a1\",\"args\":{\"a\":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,\"b\":\"100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\"},\"tool\":\"t\",\"v\":1}"
     }
+  ],
+  "calls": [
+    {
+      "name": "omitted_default",
+      "tool": "refund",
+      "params": [{"name": "order_id"}, {"name": "currency", "default": "usd"}, {"name": "note", "default": null}],
+      "passed": {"order_id": "o1"},
+      "keyed": {"order_id": "o1"}
+    },
+    {
+      "name": "explicit_default",
+      "tool": "refund",
+      "params": [{"name": "order_id"}, {"name": "currency", "default": "usd"}, {"name": "note", "default": null}],
+      "passed": {"order_id": "o1", "currency": "usd"},
+      "keyed": {"order_id": "o1", "currency": "usd"}
+    },
+    {
+      "name": "explicit_other_value",
+      "tool": "refund",
+      "params": [{"name": "order_id"}, {"name": "currency", "default": "usd"}, {"name": "note", "default": null}],
+      "passed": {"order_id": "o1", "currency": "eur"},
+      "keyed": {"order_id": "o1", "currency": "eur"}
+    },
+    {
+      "name": "explicit_null_over_default",
+      "tool": "refund",
+      "params": [{"name": "order_id"}, {"name": "currency", "default": "usd"}, {"name": "note", "default": null}],
+      "passed": {"order_id": "o1", "currency": null},
+      "keyed": {"order_id": "o1"}
+    },
+    {
+      "name": "explicit_null_over_null_default",
+      "tool": "refund",
+      "params": [{"name": "order_id"}, {"name": "currency", "default": "usd"}, {"name": "note", "default": null}],
+      "passed": {"order_id": "o1", "note": null},
+      "keyed": {"order_id": "o1"}
+    },
+    {
+      "name": "key_fields_pick",
+      "tool": "refund",
+      "params": [{"name": "order_id"}, {"name": "currency", "default": "usd"}, {"name": "note", "default": null}],
+      "key_fields": ["order_id", "currency?"],
+      "passed": {"order_id": "o1", "note": "n"},
+      "keyed": {"order_id": "o1"}
+    }
   ]
 }

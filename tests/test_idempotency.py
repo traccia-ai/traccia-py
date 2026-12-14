@@ -66,7 +66,7 @@ def _numpy():
 def test_vector_file():
     """The file is shared with the Node SDK; both pin the same LF-normalised hash."""
     digest = hashlib.sha256(VECTOR_FILE.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    assert digest == "f2e98b6f8db27fedc3c0569f4b4e3e5b97e61784b27029249618d40b0c7e1def"
+    assert digest == "1f3a6f91c43c41c09417d92f3fb39895db4911cb8477f4fd9f24144098c08607"
     assert VECTORS["version"] == 1
     names = [c["name"] for c in CASES]
     assert len(names) == len(set(names))
@@ -628,3 +628,19 @@ def test_a_dashboard_idempotent_tool_keeps_its_settings_when_the_status_goes_una
         pass
     assert len(ui_server.gets) == 2
     assert ui_server.checks[-1]["action"].get("idempotent")
+
+
+def test_a_dashboard_idempotent_tool_keys_only_the_arguments_passed(ui_server):
+    # As for a tool marked in code (and in Node): a default the call left out is not keyed.
+    ui_server.tools = {"refund": {}}
+
+    @traccia.govern(name="refund", as_type="tool")
+    def refund(order_id, currency="usd"):
+        return order_id
+
+    _in_run(refund, "o1")
+    _in_run(refund, "o1", currency="usd")
+    assert [i["key"] for i in ui_server.idempotency()] == [
+        derive_key("a1", "refund", {"order_id": "o1"}),
+        derive_key("a1", "refund", {"order_id": "o1", "currency": "usd"}),
+    ]

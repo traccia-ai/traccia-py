@@ -49,8 +49,8 @@ class Unkeyable(ValueError):
 class IdempotencySpec:
     """An idempotent tool's settings, validated once when the tool is decorated.
 
-    ``defaults`` are already converted by ``key_types``. ``unkeyable``: the dashboard's settings
-    do not fit the tool, so every call is unkeyable for this reason.
+    ``unkeyable``: the dashboard's settings do not fit the tool, so every call is unkeyable for
+    this reason.
     """
 
     name: str
@@ -58,8 +58,6 @@ class IdempotencySpec:
     var_keyword: Optional[str] = None
     scope: str = "agent"
     key_types: Dict[str, str] = dataclasses.field(default_factory=dict)
-    defaults: Dict[str, Any] = dataclasses.field(default_factory=dict)
-    default_forms: Dict[str, str] = dataclasses.field(default_factory=dict)
     unconfirmed_types: Tuple[type, ...] = ()
     release_types: Tuple[type, ...] = ()
     release_unconfirmed: bool = False
@@ -93,16 +91,6 @@ def _is_numpy_scalar(v: Any) -> bool:
                for c in cls.__mro__)
 
 
-class _KeyedNone:
-    """An explicit None the key keeps as null (see drop_defaults)."""
-
-    __slots__ = ()
-
-    def __repr__(self) -> str:
-        return "None"
-
-
-KEYED_NONE = _KeyedNone()
 # What key_types trims: ASCII whitespace only, as Node does (str.strip() and JS trim() strip more).
 _KEY_SPACE = " \t\n\r\f\v"
 # Decimals (and key_types numbers) whose exponent is beyond this are not keyed as numbers.
@@ -111,7 +99,7 @@ _MAX_DECIMAL_EXPONENT = 400
 
 def _enc(v: Any, path: str, depth: int) -> str:
     where = path or "value"
-    if v is None or v is KEYED_NONE:
+    if v is None:
         return "null"
     if _is_numpy_scalar(v):
         v = v.item()  # numpy int, float and bool key like the Python value
@@ -277,60 +265,6 @@ def coerce_key_types(arguments: Dict[str, Any], key_types: Optional[Dict[str, st
             out[name] = _coerce(out[name], kind)
     return out
 
-
-# Defaults whose canonical form can never change. A tuple of them is one too.
-_FIXED_TYPES = (type(None), bool, int, float, str, Decimal, uuid.UUID, date)
-
-
-def _fixed(value: Any) -> bool:
-    kind = type(value)
-    if kind is tuple:
-        return all(type(v) in _FIXED_TYPES for v in value)
-    if kind is datetime:
-        return value.tzinfo is None or type(value.tzinfo) is timezone
-    return kind in _FIXED_TYPES
-
-
-def fixed_default_forms(defaults: Dict[str, Any]) -> Dict[str, str]:
-    """The canonical form of each immutable default, read once at decoration; drop_defaults()
-    canonicalises any other default on every call."""
-    forms = {}
-    for name, value in defaults.items():
-        if _fixed(value):
-            try:
-                forms[name] = canonical_json(value)
-            except Exception:  # noqa: BLE001 - not keyable: compared on every call
-                pass
-    return forms
-
-
-def drop_defaults(
-    arguments: Dict[str, Any], defaults: Dict[str, Any], forms: Optional[Dict[str, str]] = None
-) -> Dict[str, Any]:
-    """``arguments`` with those left at their default (the same object or canonical form) set to
-    None, so they key as if omitted, as in Node. An explicit None for a non-None default keys as null.
-    """
-    def at_default(name: str) -> bool:
-        if name not in defaults:
-            return False
-        value, default = arguments[name], defaults[name]
-        if value is default:
-            return True
-        try:
-            form = canonical_json(value)
-            return form == (forms[name] if forms and name in forms else canonical_json(default))
-        except Exception:  # unkeyable on either side: keep it, and let derive_key say why
-            return False
-
-    # None rather than removed: a key field left at its default still counts as given.
-    def keyed(name: str, value: Any) -> Any:
-        if at_default(name):
-            return None
-        if value is None and name in defaults and defaults[name] is not None:
-            return KEYED_NONE
-        return value
-
-    return {k: keyed(k, v) for k, v in arguments.items()}
 
 
 _logger = logging.getLogger(__name__)
