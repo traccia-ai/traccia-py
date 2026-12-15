@@ -741,6 +741,7 @@ def load_config_with_priority(
             "exporters": {}, 
             "instrumentation": {}, 
             "rate_limiting": {},
+            "metrics": {},
             "runtime": {},
             "logging": {},
             "advanced": {}

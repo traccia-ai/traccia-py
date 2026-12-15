@@ -71,7 +71,10 @@ def compile_body(
     else:
         required = extract_from_body(prompt_type, body)
 
-    used = set(required or [])
+    # A variable is "used" when the template references it, even if the payload's
+    # declared variables list does not mention it. Otherwise a supplied value that
+    # was actually substituted would be reported as an unknown extra.
+    used = set(required or []) | set(extract_from_body(prompt_type, body))
 
     if prompt_type == "text":
         text, _ = compile_string(str(body.get("text") or ""), variables, required=required)

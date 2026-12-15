@@ -779,6 +779,12 @@ def _offloop_pool() -> ThreadPoolExecutor:
         return _offloop_executor
 
 
+def submit_off_loop(fn: Callable[..., Any], *args: Any) -> Future:
+    """Submit ``fn(*args)`` to the policy-check executor in a copy of the caller's context."""
+    ctx = contextvars.copy_context()
+    return _offloop_pool().submit(ctx.run, fn, *args)
+
+
 async def run_off_loop(
     fn: Callable[..., Any],
     *args: Any,
