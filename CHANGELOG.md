@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A `@govern(as_type="tool")` tool called inside a `@govern` run joins that run (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agent_id`, `policy_fail_mode` or `fail_open`
 - `check_agent_status()` called by your code no longer changes the current run's dashboard settings
 
+### Fixed
+- A `max_spans_per_second` below 1 no longer drops every span.
+- OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). When the Agents SDK leaves out one of the two times, the span lasts as long as the time between its start and end callbacks, so a recorded start is never paired with a callback time. A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
+
 ## [0.1.36] - 2026-11-28
 
 ### Fixed
@@ -48,6 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Bundled prices are built from LiteLLM commit `6245f94` (5,320 models). They are now refreshed and reviewed in each release instead of being downloaded while the release is built
 
 ### Fixed
+- OpenAI Responses spans record the response text as `llm.completion` and a `llm.finish_reason` (TRC-282). The text was read from the wrong part of `output` (parts of type `text` instead of the `output_text` parts inside `message` items), so a real response recorded no completion. `llm.completion` now matches the SDK's `response.output_text`, or the refusal text when the model only refused. `llm.finish_reason` uses the Chat Completions values: `stop`, `tool_calls` when the response ends with a function or custom tool call, `length` when `max_output_tokens` cut it off, and `content_filter`, which now reaches the provider content-filter guardrail finding as it does for Chat. Failed, cancelled and in-progress responses get no finish reason; `llm.response.status` still records them
 - `init(auto_start_trace=False)` and `init(auto_trace_name=...)` take effect when a `traccia.toml` is present; before, the config file's default (`True` / `"root"`) won over the argument. Not passed, they are still taken from the config file
 - The root span that `init()` starts is ended and exported at interpreter exit, `stop_tracing()`, `end_auto_trace()` and `trace()`. Before, it was never ended, so spans pointed to a parent that never arrived and the dashboard showed several roots in one trace. At exit, LLM calls still in flight are settled first, so they end inside it, and this also holds after `stop_tracing()` and a second `init()`
 - Ending the auto-started root from another thread or asyncio task, or while one of its children is the active span, no longer logs a context error or drops that child. The ended root is never used as a parent again; spans started where it is still current begin a new trace
