@@ -114,13 +114,24 @@ def _call_key(
             return CallKey(unkeyable=Unkeyable(f"{type(exc).__name__} while computing key_extra"))
     try:
         key = derive_key(
-            agent, spec.name, arguments if key_arguments is None else key_arguments, spec.key_fields, extra
+            agent, spec.name, arguments if key_arguments is None else key_arguments, spec.key_fields, extra,
+            positional=_var_positional(bound_args),
         )
     except Unkeyable as u:
         return CallKey(unkeyable=u)
     except Exception as exc:  # e.g. a raising model_dump(): send only the type
         return CallKey(unkeyable=Unkeyable(f"{type(exc).__name__} while keying arguments"))
     return CallKey(key, _offline_downstream_key(key))
+
+
+def _var_positional(bound_args: Optional[inspect.BoundArguments]) -> Optional[str]:
+    """The name of the tool's ``*args`` parameter, if it has one."""
+    if bound_args is None:
+        return None
+    return next(
+        (p.name for p in bound_args.signature.parameters.values() if p.kind is inspect.Parameter.VAR_POSITIONAL),
+        None,
+    )
 
 
 # A call denied as in flight re-checks with doubling delays, so it runs if the first call fails.

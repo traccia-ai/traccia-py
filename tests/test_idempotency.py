@@ -67,7 +67,7 @@ def _numpy():
 def test_vector_file():
     """The file is shared with the Node SDK; both pin the same LF-normalised hash."""
     digest = hashlib.sha256(VECTOR_FILE.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    assert digest == "5915428dcaa5d5905402024f03d0e5a89ab9907a3d93fa70a4fc4893e6c6a21d"
+    assert digest == "7aba88e8ff7ed466ea0495c52bf10c2667fa1d7bfb4e7edc0859ee18dd4d2b1f"
     assert VECTORS["version"] == 1
     names = [c["name"] for c in CASES]
     assert len(names) == len(set(names))
@@ -83,6 +83,8 @@ def test_shared_vectors(case):
     if "key_types" in case:
         args = coerce_key_types(args, case["key_types"])
     extra = {"extra": _native(case["extra"])} if "extra" in case else {}
+    if case.get("positional"):
+        extra["positional"] = "args"  # a *args parameter named args
     if case.get("unkeyable"):
         with pytest.raises(Unkeyable):
             derive_key(case["agent"], case["tool"], args, case.get("key_fields"), **extra)

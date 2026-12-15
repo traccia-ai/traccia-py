@@ -412,11 +412,15 @@ def effective_spec(
 
 
 def derive_key(agent_id: Optional[str], tool: str, arguments: Dict[str, Any],
-               key_fields: Optional[Sequence[str]] = None, extra: Any = None) -> str:
+               key_fields: Optional[Sequence[str]] = None, extra: Any = None,
+               positional: Optional[str] = None) -> str:
     """``idk1_`` + SHA-256 of the canonical call; ``None`` arguments are dropped.
 
     Same bytes as ``canonical_json({"agent", "args", "tool", "v": 1})``, built here so reasons
     name argument paths. ``extra`` (from ``key_extra``) adds an ``"extra"`` member unless None.
+    ``positional`` names the tool's ``*args`` parameter: when it is keyed, a ``"positional": true``
+    member is added, as Node adds for a call keyed by position, so a parameter that is merely
+    named ``args`` never shares its key.
     """
     if key_fields is None:
         names = list(arguments)
@@ -431,8 +435,9 @@ def derive_key(agent_id: Optional[str], tool: str, arguments: Dict[str, Any],
     args = {k: arguments[k] for k in names if arguments[k] is not None}
     agent = _enc("" if agent_id is None else agent_id, "agent", 1)
     extra_member = "" if extra is None else ',"extra":' + _enc(extra, "key_extra", 1)
-    material = '{"agent":%s,"args":%s%s,"tool":%s,"v":1}' % (
-        agent, _enc(args, "", 1), extra_member, _enc(tool, "tool", 1))
+    positional_member = ',"positional":true' if positional is not None and positional in args else ""
+    material = '{"agent":%s,"args":%s%s%s,"tool":%s,"v":1}' % (
+        agent, _enc(args, "", 1), extra_member, positional_member, _enc(tool, "tool", 1))
     return KEY_PREFIX + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 

@@ -133,3 +133,23 @@ def test_an_error_whose_attribute_lookup_raises_still_settles_unconfirmed(idem_s
     with _identity(), pytest.raises(Hostile):
         asyncio.run(pay("o1")) if is_async else pay("o1")
     assert _idem_outcomes(idem_server) == ["unconfirmed"]
+
+
+def test_an_args_tool_keys_like_a_node_positional_call_and_apart_from_a_named_args(idem_server):
+    # Node keys transfer("A", 10) as {"args": [...]} marked positional; a Python *args tool must match
+    # it, while a parameter that happens to be named args keys like one Node object argument.
+    @idem_tool("transfer")
+    def by_position(*args):
+        return "ok"
+
+    @idem_tool("transfer")
+    def by_name(args):
+        return "ok"
+
+    with _identity():
+        by_position("A", 10)
+        by_name(args=["A", 10])
+    positional, named = [s["idempotency"]["key"] for s in idem_server.settles if s.get("idempotency")]
+    assert positional == derive_key("a1", "transfer", {"args": ["A", 10]}, positional="args")
+    assert named == derive_key("a1", "transfer", {"args": ["A", 10]})
+    assert positional != named

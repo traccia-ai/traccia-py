@@ -9,6 +9,14 @@
       "canonical": "{\"agent\":\"a1\",\"args\":{\"a\":\"x\",\"b\":1},\"tool\":\"t\",\"v\":1}"
     },
     {
+      "name": "positional_marker",
+      "agent": "a1",
+      "tool": "t",
+      "args": {"args": ["A", 10]},
+      "positional": true,
+      "canonical": "{\"agent\":\"a1\",\"args\":{\"args\":[\"A\",10]},\"positional\":true,\"tool\":\"t\",\"v\":1}"
+    },
+    {
       "name": "none_top_dropped",
       "agent": "a1",
       "tool": "t",
