@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- Every span gets `governance.integrity_hash` from the SDK again. The governance enrichment processor formatted the span's trace and span IDs as integers, but they are hex strings, so it raised on every span and the hash was never set (ingestion then filled one in). The hash is `sha256("<trace_id>:<span_id>:<event_type>")` with lowercase, zero-padded hex IDs, the same value the Node SDK and ingestion compute. It identifies the span; it is not a digest of the span's content. Spans already exported keep the hash ingestion gave them, which has the same value
+- A span processor that raises is logged instead of being skipped silently: a warning with the traceback the first time a processor fails, then DEBUG for later failures. Tracing still continues
 - A `max_spans_per_second` below 1 no longer drops every span.
 - OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). When the Agents SDK leaves out one of the two times, the span lasts as long as the time between its start and end callbacks, so a recorded start is never paired with a callback time. A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
 
