@@ -141,14 +141,14 @@ def _enc(v: Any, path: str, depth: int) -> str:
     if isinstance(v, datetime):
         if v.utcoffset() is None:
             # No zone marker, so it never equals an aware time (those end in Z).
-            return '"%04d-%02d-%02dT%02d:%02d:%02d.%03d"' % (
-                v.year, v.month, v.day, v.hour, v.minute, v.second, v.microsecond // 1000)
+            return '"%04d-%02d-%02dT%02d:%02d:%02d.%s"' % (
+                v.year, v.month, v.day, v.hour, v.minute, v.second, _fraction(v.microsecond))
         try:
             u = v.astimezone(timezone.utc)
         except OverflowError:
             raise Unkeyable(f"{where} is a datetime outside the UTC range") from None
-        return '"%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"' % (
-            u.year, u.month, u.day, u.hour, u.minute, u.second, u.microsecond // 1000)
+        return '"%04d-%02d-%02dT%02d:%02d:%02d.%sZ"' % (
+            u.year, u.month, u.day, u.hour, u.minute, u.second, _fraction(u.microsecond))
     if isinstance(v, date):
         return _quote(v.isoformat())
     if isinstance(v, uuid.UUID):
@@ -213,6 +213,12 @@ def _instance_data(v: Any) -> list:
     return held
 
 
+def _fraction(microsecond: int) -> str:
+    """Milliseconds, as Node's toISOString() writes a Date; microseconds only when there are some,
+    so two times in one millisecond still key apart."""
+    return "%03d" % (microsecond // 1000) if microsecond % 1000 == 0 else "%06d" % microsecond
+
+
 def _object(d: Dict[Any, Any], path: str, where: str, depth: int) -> str:
     items: Dict[str, Any] = {}
     for k, val in d.items():
@@ -223,7 +229,8 @@ def _object(d: Dict[Any, Any], path: str, where: str, depth: int) -> str:
             raise Unkeyable(f"{where} has two keys that are equal after NFC normalization")
         items[key] = val
     return "{" + ",".join(
-        _quote(k) + ":" + _enc(items[k], f"{path}.{k}" if path else k, depth) for k in sorted(items)
+        # Below the arguments a key is data (an email, an account id): never written into a reason.
+        _quote(k) + ":" + _enc(items[k], f"{path}[key]" if path else k, depth) for k in sorted(items)
     ) + "}"
 
 

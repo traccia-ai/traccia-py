@@ -210,8 +210,8 @@ def _build_idempotency_spec(
 
     if in_flight_wait_s is not None and not idempotent:
         raise ValueError("in_flight_wait_s requires idempotent=True")
-    if in_flight_wait_s is not None and not in_flight_wait_s >= 0:
-        raise ValueError("in_flight_wait_s must be 0 or more seconds")
+    if in_flight_wait_s is not None and not 0 <= in_flight_wait_s < float("inf"):
+        raise ValueError("in_flight_wait_s must be 0 or more seconds, and finite")
 
     if idempotent and not name:
         # The name is part of the key, and a function's own name is not stable enough.
@@ -249,6 +249,8 @@ def _bind(sig: inspect.Signature, spec: Optional[IdempotencySpec], args: tuple, 
 
 
 def _refuse_generator(spec: Optional[IdempotencySpec], result: Any) -> None:
+    # Generator functions are refused when decorated, so this function's body ran before returning
+    # the generator and may have acted: the TypeError settles as unconfirmed and holds the key.
     if spec is not None and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
         raise TypeError("idempotent tools cannot return generators in v1")
 

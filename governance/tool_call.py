@@ -408,15 +408,18 @@ def _failure_outcome(exc: BaseException, spec: Optional[IdempotencySpec]) -> Out
     (the retry runs with the same downstream key, which the downstream dedupes)."""
     hold = spec.unconfirmed_types if spec is not None else ()
     release = spec.release_types if spec is not None else ()
+    inner = getattr(exc, _SETTLED_BY_TOOL, False)
     try:
-        maybe_done = getattr(exc, _SETTLED_BY_TOOL, False) or is_unconfirmed(exc, hold, release)
+        maybe_done = inner or is_unconfirmed(exc, hold, release)
     except Exception:  # noqa: BLE001 - classifying must never cost the settle
         maybe_done = True
-    try:
-        # An error leaving an inner tool says nothing definite about the tools around it.
-        setattr(exc, _SETTLED_BY_TOOL, True)
-    except Exception:  # noqa: BLE001
-        pass
+    if spec is not None:
+        try:
+            # An error leaving an inner idempotent tool says nothing definite about the tools around
+            # it. A tool with no key vouches for nothing, so it leaves the error as it is.
+            setattr(exc, _SETTLED_BY_TOOL, True)
+        except Exception:  # noqa: BLE001
+            pass
     if maybe_done:
         return OUTCOME_ABANDON if spec is not None and spec.release_unconfirmed else OUTCOME_UNCONFIRMED
     return OUTCOME_RELEASE
