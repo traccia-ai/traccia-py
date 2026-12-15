@@ -34,11 +34,13 @@ _QUOTE_LOOKALIKES = str.maketrans(
         "\u201a": "'",  # single low-9 quotation mark
         "\u201b": "'",  # single high-reversed-9 quotation mark
         "\u2032": "'",  # prime
+        "\u2035": "'",  # reversed prime
         "\u201c": '"',  # left double quotation mark
         "\u201d": '"',  # right double quotation mark
         "\u201e": '"',  # double low-9 quotation mark
         "\u201f": '"',  # double high-reversed-9 quotation mark
         "\u2033": '"',  # double prime
+        "\u2036": '"',  # reversed double prime
     }
 )
 
@@ -46,12 +48,14 @@ _QUOTE_LOOKALIKES = str.maketrans(
 def _fold_unicode(text: str) -> str:
     """Make text that only differs in look-alike characters compare equal.
 
-    NFKC turns compatibility characters into their plain form: no-break, narrow
-    no-break and other fixed-width spaces become a normal space, full-width letters
-    become ASCII, and ligatures are split. Curly quotes and primes are not changed by
-    NFKC, so they are mapped to ASCII quotes.
+    Curly quotes and primes are mapped to ASCII quotes first. Then NFKC turns
+    compatibility characters into their plain form: no-break, narrow no-break and other
+    fixed-width spaces become a normal space, full-width letters become ASCII, and
+    ligatures are split. The order matters: NFKC splits a double prime (U+2033) into
+    two single primes, so mapping after it would turn ``6\u2033`` into ``6''``
+    instead of ``6"``.
     """
-    return unicodedata.normalize("NFKC", text).translate(_QUOTE_LOOKALIKES)
+    return unicodedata.normalize("NFKC", text.translate(_QUOTE_LOOKALIKES))
 
 
 def _prepare_pair(

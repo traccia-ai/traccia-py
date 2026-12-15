@@ -54,6 +54,19 @@ def test_builtin_text_scorers_normalize_unicode():
     assert run_builtin_scorer("contains", output="We do offer it.", expected="don't", config=cfg)["passed"] is False
 
 
+def test_builtin_normalize_unicode_maps_primes_before_nfkc():
+    # NFKC splits a double prime into two single primes, so the quote mapping has to run first.
+    cfg = {"normalize_unicode": True}
+    assert run_builtin_scorer("exact_match", output="6\u2033", expected='6"', config=cfg)["passed"]
+    assert run_builtin_scorer("contains", output="A 6\u2033 pipe.", expected='6" pipe', config=cfg)["passed"]
+    assert run_builtin_scorer("exact_match", output='6"', expected="6\u2033", config=cfg)["passed"]
+    assert run_builtin_scorer("exact_match", output="5\u2032 10\u2033", expected="5' 10\"", config=cfg)["passed"]
+    # The reversed double prime splits the same way under NFKC.
+    assert run_builtin_scorer("exact_match", output="\u2036quoted\u2036", expected='"quoted"', config=cfg)["passed"]
+    # A double prime is one quote, not two apostrophes.
+    assert run_builtin_scorer("exact_match", output="6\u2033", expected="6''", config=cfg)["passed"] is False
+
+
 def test_builtin_normalize_unicode_respects_case_sensitive():
     cfg = {"normalize_unicode": True, "case_sensitive": True}
     assert run_builtin_scorer("contains", output="Don\u2019t", expected="don't", config=cfg)["passed"] is False
