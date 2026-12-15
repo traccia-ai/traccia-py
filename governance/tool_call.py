@@ -153,16 +153,16 @@ def _jittered(delay: float) -> float:
 
 
 def _in_flight_pauses(wait_s: float) -> Iterator[float]:
-    """The pauses before each re-check, doubling and jittered, that end within ``wait_s``."""
+    """The pauses before each re-check, doubling and jittered, the last cut to end at ``wait_s``."""
     deadline = _monotonic() + wait_s
 
     def pauses() -> Iterator[float]:
         delay = IN_FLIGHT_FIRST_DELAY_S
         while True:
-            pause = _jittered(delay)
-            if _monotonic() + pause > deadline:
+            left = deadline - _monotonic()
+            if left <= 0:
                 return
-            yield pause
+            yield min(_jittered(delay), left)
             delay = min(delay * 2, IN_FLIGHT_MAX_DELAY_S)
 
     return pauses()

@@ -1956,8 +1956,8 @@ def _run_as(runner, sync_tool, async_tool, *args):
                  id="waits and runs once the first call failed"),
     pytest.param([IN_FLIGHT, REPEAT], None, "sync", ("idempotency_repeat", True), [0.5], [None, True],
                  id="ends as a repeat: already done"),
-    pytest.param([IN_FLIGHT] * 50, 5, "sync", ("idempotency_in_flight", False), [0.5, 1.0, 2.0],
-                 [None, True, True, True], id="gives up after its limit"),
+    pytest.param([IN_FLIGHT] * 50, 5, "sync", ("idempotency_in_flight", False), [0.5, 1.0, 2.0, 1.5],
+                 [None, True, True, True, True], id="gives up after its limit"),
     # sleeping on the loop would freeze it: raise at once
     pytest.param([IN_FLIGHT, None], None, "sync on the event loop thread", ("idempotency_in_flight", False), [], [None],
                  id="a sync tool on the event loop thread does not wait"),
@@ -1988,6 +1988,23 @@ def test_in_flight(idem_server, script, wait, runner, result, slept, rechecks):
     assert idem_server.slept == slept
     # rechecks are flagged, so the server neither counts nor stores them
     assert [c["context"]["idempotency"].get("recheck") for c in idem_server.checks] == rechecks
+
+
+@pytest.mark.parametrize("wait_s, pauses", [
+    pytest.param(3, [0.5, 1.0, 1.5], id="the last pause is cut to end at the deadline"),
+    pytest.param(30, [0.5, 1.0, 2.0] + [4.0] * 6 + [2.5], id="the 30 s default waits the full 30 s"),
+    pytest.param(0, [], id="no wait: no pauses"),
+])
+def test_in_flight_pauses_wait_the_full_time(idem_server, wait_s, pauses):
+    from traccia.governance import tool_call
+
+    # idem_server fakes the clock and turns jitter off; each pause taken advances the clock
+    taken = []
+    for pause in tool_call._in_flight_pauses(wait_s):
+        taken.append(pause)
+        tool_call._sleep(pause)
+    assert taken == pytest.approx(pauses)
+    assert sum(taken) == pytest.approx(wait_s)
 
 
 @pytest.mark.parametrize("script, pep, is_async, same_args, result, checks, outcomes", [

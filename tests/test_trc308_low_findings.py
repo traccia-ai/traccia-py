@@ -119,6 +119,8 @@ def test_an_error_whose_attribute_lookup_raises_still_settles_unconfirmed(idem_s
     # Reading the settlement marker must not replace the tool's error or skip the settle.
     class Hostile(Exception):
         def __getattr__(self, name):
+            if name.startswith("__"):  # Python and pytest internals (pytest < 3.11 reads __notes__ unguarded)
+                raise AttributeError(name)
             raise RuntimeError(f"no {name} here")
 
     if is_async:
