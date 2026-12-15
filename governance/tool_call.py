@@ -408,9 +408,9 @@ def _failure_outcome(exc: BaseException, spec: Optional[IdempotencySpec]) -> Out
     (the retry runs with the same downstream key, which the downstream dedupes)."""
     hold = spec.unconfirmed_types if spec is not None else ()
     release = spec.release_types if spec is not None else ()
-    inner = getattr(exc, _SETTLED_BY_TOOL, False)
     try:
-        maybe_done = inner or is_unconfirmed(exc, hold, release)
+        # Inside the try: a custom error's attribute lookup may raise anything.
+        maybe_done = getattr(exc, _SETTLED_BY_TOOL, False) or is_unconfirmed(exc, hold, release)
     except Exception:  # noqa: BLE001 - classifying must never cost the settle
         maybe_done = True
     if spec is not None:

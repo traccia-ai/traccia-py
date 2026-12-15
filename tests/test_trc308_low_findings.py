@@ -112,3 +112,24 @@ def test_a_plain_function_that_returned_a_generator_stays_unconfirmed(idem_serve
     with _identity(), pytest.raises(TypeError, match="cannot return generators"):
         send_batch(["a"])
     assert _idem_outcomes(idem_server) == ["unconfirmed"]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_an_error_whose_attribute_lookup_raises_still_settles_unconfirmed(idem_server, is_async):
+    # Reading the settlement marker must not replace the tool's error or skip the settle.
+    class Hostile(Exception):
+        def __getattr__(self, name):
+            raise RuntimeError(f"no {name} here")
+
+    if is_async:
+        @idem_tool("pay")
+        async def pay(order):
+            raise Hostile("gateway timed out")
+    else:
+        @idem_tool("pay")
+        def pay(order):
+            raise Hostile("gateway timed out")
+
+    with _identity(), pytest.raises(Hostile):
+        asyncio.run(pay("o1")) if is_async else pay("o1")
+    assert _idem_outcomes(idem_server) == ["unconfirmed"]
