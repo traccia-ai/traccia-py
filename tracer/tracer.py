@@ -18,19 +18,27 @@ _warned_processor_failures: Set[tuple] = set()
 
 
 def _report_processor_failure(processor: Any, hook: str) -> None:
-    """Log a processor exception: a warning the first time, debug after that."""
-    key = (type(processor), hook)
-    if key in _warned_processor_failures:
-        _logger.debug("Span processor %s.%s failed", type(processor).__name__, hook, exc_info=True)
-        return
-    _warned_processor_failures.add(key)
-    _logger.warning(
-        "Span processor %s.%s raised and was skipped for this span. "
-        "Further failures from it are logged at DEBUG.",
-        type(processor).__name__,
-        hook,
-        exc_info=True,
-    )
+    """Log a processor exception: a warning the first time, debug after that.
+
+    Best effort: called from Span.end(), so an exception from logging itself (a
+    handler or filter that raises) is swallowed, and the remaining processors and
+    the span's export still run.
+    """
+    try:
+        key = (type(processor), hook)
+        if key in _warned_processor_failures:
+            _logger.debug("Span processor %s.%s failed", type(processor).__name__, hook, exc_info=True)
+            return
+        _warned_processor_failures.add(key)
+        _logger.warning(
+            "Span processor %s.%s raised and was skipped for this span. "
+            "Further failures from it are logged at DEBUG.",
+            type(processor).__name__,
+            hook,
+            exc_info=True,
+        )
+    except Exception:
+        pass
 
 
 class Tracer:

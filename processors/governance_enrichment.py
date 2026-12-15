@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from typing import Any, Optional
 
 from traccia.governance import schema as G
@@ -65,31 +66,37 @@ class GovernanceEnrichmentProcessor(SpanProcessor):
             )
 
 
+_HEX_DIGITS = re.compile(r"[0-9a-f]+")
+
+
 def _canonical_id(value: Any, width: int) -> str:
     """Return an OTel ID as lowercase hex, zero-padded to ``width`` characters.
 
     Accepts the int form (OTel SDK), the hex-string form (Traccia ``SpanContext``,
     OTLP JSON, with or without ``0x``) and raw bytes (OTLP protobuf). A missing or
-    unrecognised value gives ``""``.
+    malformed value gives ``""``: a negative or signed value, anything but hex
+    digits (``int(text, 16)`` would also allow signs, underscores and inner
+    whitespace), or a value wider than ``width`` hex characters.
     """
     if value is None or isinstance(value, bool):
         return ""
     if isinstance(value, int):
-        return format(value, f"0{width}x") if value >= 0 else ""
+        if value < 0 or value.bit_length() > width * 4:
+            return ""
+        return format(value, f"0{width}x")
     if isinstance(value, (bytes, bytearray)):
-        return value.hex().zfill(width)
-    if isinstance(value, str):
+        text = bytes(value).hex()
+    elif isinstance(value, str):
         text = value.strip().lower()
         if text.startswith("0x"):
             text = text[2:]
-        if not text:
+        if not _HEX_DIGITS.fullmatch(text):
             return ""
-        try:
-            int(text, 16)
-        except ValueError:
-            return text
-        return text.zfill(width)
-    return ""
+    else:
+        return ""
+    if not text or len(text) > width:
+        return ""
+    return text.zfill(width)
 
 
 def integrity_fingerprint(trace_id: Any, span_id: Any, event_type: Any) -> str:

@@ -179,11 +179,63 @@ def test_span_without_context_attribute():
     assert span.attributes[G.INTEGRITY_HASH] == _expected("", "", "inference")
 
 
-def test_non_hex_string_id_does_not_raise():
-    # Not a valid OTel ID, but enrichment must still finish and stay deterministic.
-    a = integrity_fingerprint("not-hex", "??", "inference")
-    assert a == integrity_fingerprint("NOT-HEX", "??", "inference")
-    assert a == _expected("not-hex", "??", "inference")
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not-hex",
+        "??",
+        "0x",
+        "   ",
+        "-1",  # signed: int(text, 16) accepts it
+        "+ab",
+        "-0x1",
+        "a_b",  # underscore: int(text, 16) accepts it
+        "ab cd",  # inner whitespace
+        "0x0x1",
+        "١٢",  # non-ASCII digits
+        "",
+    ],
+)
+def test_malformed_string_ids_give_the_empty_fallback(bad):
+    assert integrity_fingerprint(bad, bad, "inference") == _expected("", "", "inference")
+
+
+@pytest.mark.parametrize(
+    "trace_id, span_id",
+    [
+        ("f" * 33, "f" * 17),  # one hex digit too wide
+        ("0x" + "1" * 33, "0x" + "1" * 17),
+        (2**128, 2**64),  # one bit too wide
+        (b"\x01" * 17, b"\x01" * 9),  # one byte too wide
+    ],
+)
+def test_oversized_ids_give_the_empty_fallback(trace_id, span_id):
+    assert integrity_fingerprint(trace_id, span_id, "inference") == _expected("", "", "inference")
+
+
+@pytest.mark.parametrize(
+    "trace_id, span_id, trace_hex, span_hex",
+    [
+        ("f" * 32, "f" * 16, "f" * 32, "f" * 16),
+        (2**128 - 1, 2**64 - 1, "f" * 32, "f" * 16),
+        (b"\xff" * 16, b"\xff" * 8, "f" * 32, "f" * 16),
+        (0, 0, "0" * 32, "0" * 16),
+    ],
+)
+def test_ids_at_the_field_width_are_kept(trace_id, span_id, trace_hex, span_hex):
+    assert integrity_fingerprint(trace_id, span_id, "inference") == _expected(
+        trace_hex, span_hex, "inference"
+    )
+
+
+def test_empty_bytes_id_is_missing():
+    assert integrity_fingerprint(b"", bytearray(), "inference") == _expected("", "", "inference")
+
+
+def test_malformed_span_context_still_gets_a_hash():
+    span = _FakeSpan(context=SpanContext(trace_id="-1", span_id="f" * 17))
+    GovernanceEnrichmentProcessor().on_end(span)
+    assert span.attributes[G.INTEGRITY_HASH] == _expected("", "", "inference")
 
 
 @pytest.mark.parametrize("bad", [object(), 1.5, True, -1, ["a"]])
@@ -236,3 +288,50 @@ def test_governance_processor_logs_nothing_on_success(caplog, provider):
         with tp.get_tracer("t").start_as_current_span("x"):
             pass
     assert not _tracer_records(caplog)
+
+
+class _BoomEnded(SpanProcessor):
+    def on_end(self, span):
+        pass
+
+    def on_ended(self, span):
+        raise RuntimeError("boom after end")
+
+
+class _RaisingHandler(logging.Handler):
+    """A handler whose failure is not routed through Handler.handleError."""
+
+    def handle(self, record):
+        raise OSError("log sink down")
+
+
+class _RaisingFilter(logging.Filter):
+    def filter(self, record):
+        raise ValueError("filter broke")
+
+
+@pytest.mark.parametrize("breaker", ["handler", "filter"])
+def test_logging_failure_does_not_escape_span_end(breaker, monkeypatch):
+    """Reviewer's repro: a processor fails, then logging that failure raises."""
+    monkeypatch.setattr(tracer_module, "_warned_processor_failures", set())
+    log = logging.getLogger(_TRACER_LOGGER)
+    monkeypatch.setattr(log, "level", logging.DEBUG)  # reach the DEBUG path too
+    broken = _RaisingHandler() if breaker == "handler" else _RaisingFilter()
+    (log.addHandler if breaker == "handler" else log.addFilter)(broken)
+    try:
+        tp = TracerProvider()
+        exporter = InMemorySpanExporter()
+        tp._otel_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tp.add_span_processor(_Boom())
+        tp.add_span_processor(_BoomEnded())
+        tp.add_span_processor(GovernanceEnrichmentProcessor())
+        tracer = tp.get_tracer("t")
+        for _ in range(2):  # first: WARNING path; second: DEBUG path
+            with tracer.start_as_current_span("x"):
+                pass
+    finally:
+        (log.removeHandler if breaker == "handler" else log.removeFilter)(broken)
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 2
+    # The processor after the failing one still ran.
+    assert all(G.INTEGRITY_HASH in s.attributes for s in spans)
