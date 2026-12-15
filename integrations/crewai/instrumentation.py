@@ -428,9 +428,9 @@ def _create_llm_wrapper(original_method: Callable, span_name: str) -> Callable:
                                             attributes=attributes_metrics
                                         )
                                         if prompt_tokens is not None and completion_tokens is not None:
-                                            from traccia.processors.cost_engine import compute_cost
-                                            from traccia.pricing_config import load_pricing
-                                            cost = compute_cost(str(model), prompt_tokens, completion_tokens, load_pricing())
+                                            from traccia.cost_resolver import get_resolver
+                                            # The shared table, so pricing overrides apply here too.
+                                            cost = get_resolver().compute(str(model), prompt_tokens, completion_tokens)
                                             if cost is not None and cost > 0:
                                                 recorder.record_cost(cost, attributes=attributes_metrics)
                                 except Exception:

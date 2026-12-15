@@ -460,9 +460,13 @@ class TracciaCallbackHandler(BaseCallbackHandler):
             # Cost
             if model and prompt_tokens is not None and completion_tokens is not None:
                 try:
+                    from traccia.cost_resolver import get_resolver
                     from traccia.processors.cost_engine import compute_cost
-                    from traccia.pricing_config import load_pricing
-                    cost = compute_cost(model, prompt_tokens, completion_tokens, load_pricing())
+                    # Price like the span: the shared table (with overrides) and the span's own vendor.
+                    cost = compute_cost(
+                        model, prompt_tokens, completion_tokens, get_resolver().pricing_table,
+                        vendor=span.attributes.get("llm.vendor"),
+                    )
                     if cost is not None and cost > 0:
                         recorder.record_cost(cost, attributes=attributes)
                 except Exception:

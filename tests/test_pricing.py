@@ -996,3 +996,143 @@ class TestIntegrationCostHelpers:
         span.set_attribute.side_effect = lambda k, v: span.attributes.__setitem__(k, v)
         AgentEnrichmentProcessor().on_end(span)
         assert span.attributes["llm.cost.usd"] == pytest.approx(3.0)
+
+
+# ---------------------------------------------------------------------------
+# TRC-285: span, metric and policy-settle costs agree under a pricing override
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def metrics_recorder(monkeypatch):
+    """A mock metrics recorder that every integration gets from get_metrics_recorder()."""
+    import traccia.metrics.recorder as recorder_mod
+
+    recorder = MagicMock()
+    monkeypatch.setattr(recorder_mod, "get_metrics_recorder", lambda: recorder)
+    return recorder
+
+
+def _recorded_cost(recorder) -> float:
+    # The integrations swallow every error, so a missing call means the code never got there.
+    assert recorder.record_cost.call_count == 1, "no cost metric was recorded"
+    return recorder.record_cost.call_args.args[0]
+
+
+class TestOneEffectivePricing:
+    def test_openai_call_prices_span_metric_and_settle_alike(
+        self, monkeypatch, no_env_override, metrics_recorder
+    ):
+        """The ticket's reproduction, through start_tracing(pricing_override=...)."""
+        from types import SimpleNamespace
+
+        pytest.importorskip("openai")
+        from openai.resources.chat.completions import Completions
+
+        import traccia
+        import traccia.cost_resolver as cr
+        import traccia.governance.pep as pep
+        from traccia.auto import start_tracing, stop_tracing
+        from traccia.instrumentation import openai as openai_instr
+        from traccia.tracer.provider import TracerProvider
+
+        def fake_create(self, *args, **kwargs):  # noqa: ARG001
+            usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000)
+            return SimpleNamespace(model="gpt-4o", usage=usage, choices=[])
+
+        settles = []
+        monkeypatch.setattr(Completions, "create", fake_create)
+        monkeypatch.setattr(openai_instr, "_patched", False)
+        monkeypatch.setattr(cr, "_resolver", None)  # restored after the test
+        monkeypatch.setattr(pep, "enforce_llm_call", lambda kwargs, vendor=None, api=None: {"effect": "allow"})
+        monkeypatch.setattr(pep, "finish_llm_call", lambda decision, **kw: settles.append(kw))
+
+        exported = []
+        exporter = SimpleNamespace(export=lambda spans: exported.extend(spans) or True, shutdown=lambda: None)
+        # A fresh provider and session: start_tracing() keeps a session an earlier test left
+        # running, and on main a restart keeps the old cost processor too (fixed by TRC-298).
+        stop_tracing()
+        monkeypatch.setattr(traccia, "_global_tracer_provider", TracerProvider())
+        start_tracing(
+            exporter=exporter,
+            enable_patching=False,
+            load_env=False,
+            pricing_override=GPT4O_OVERRIDE,
+        )
+        try:
+            assert openai_instr.patch_openai()
+            Completions.create(object(), model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        finally:
+            stop_tracing()
+
+        (span,) = [s for s in exported if "llm.cost.usd" in s.attributes]
+        assert span.attributes["llm.pricing.source"] == "override"
+        assert span.attributes["llm.cost.usd"] == pytest.approx(3.0)
+        assert _recorded_cost(metrics_recorder) == pytest.approx(3.0)
+        (settle,) = settles
+        assert settle["actual_usd"] == pytest.approx(3.0)
+
+    def test_langchain_metric_cost_uses_the_override(self, resolver_with_override, metrics_recorder):
+        pytest.importorskip("langchain_core")
+        from uuid import uuid4
+
+        from langchain_core.outputs import LLMResult
+
+        from traccia.integrations.langchain.callback import TracciaCallbackHandler
+
+        span = MagicMock()
+        span.attributes = {"llm.vendor": "openai", "llm.model": "gpt-4o"}
+        response = LLMResult(
+            generations=[[]],
+            llm_output={"token_usage": {"prompt_tokens": 1000, "completion_tokens": 1000}},
+        )
+        TracciaCallbackHandler()._record_langchain_llm_metrics(span, response, uuid4())
+
+        assert _recorded_cost(metrics_recorder) == pytest.approx(3.0)
+
+    def test_langchain_metric_cost_matches_the_span_for_its_vendor(
+        self, monkeypatch, no_env_override, metrics_recorder
+    ):
+        """gemini-2.0-flash-001 is $0.50 at the Gemini API and $0.75 on Vertex: the vendor decides."""
+        pytest.importorskip("langchain_core")
+        from uuid import uuid4
+
+        from langchain_core.outputs import LLMResult
+
+        import traccia.cost_resolver as cr
+        from traccia.integrations.langchain.callback import TracciaCallbackHandler
+        from traccia.processors.cost_processor import CostAnnotatingProcessor
+
+        monkeypatch.setattr(cr, "_resolver", None)  # the default table, restored after the test
+        attributes = {
+            "llm.vendor": "google_gemini",
+            "llm.model": "gemini-2.0-flash-001",
+            "llm.usage.prompt_tokens": 1_000_000,
+            "llm.usage.completion_tokens": 1_000_000,
+        }
+        span = MagicMock()
+        span.attributes = dict(attributes)
+        span.set_attribute.side_effect = lambda k, v: span.attributes.__setitem__(k, v)
+        CostAnnotatingProcessor(pricing_table=cr.get_resolver().pricing_table).on_end(span)
+
+        response = LLMResult(
+            generations=[[]],
+            llm_output={"token_usage": {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000}},
+        )
+        TracciaCallbackHandler()._record_langchain_llm_metrics(span, response, uuid4())
+
+        assert span.attributes["llm.cost.usd"] == pytest.approx(0.5)
+        assert _recorded_cost(metrics_recorder) == pytest.approx(span.attributes["llm.cost.usd"])
+
+    def test_crewai_metric_cost_uses_the_override(self, resolver_with_override, metrics_recorder):
+        from types import SimpleNamespace
+
+        from traccia.integrations.crewai.instrumentation import _create_llm_wrapper
+
+        llm = SimpleNamespace(model="gpt-4o")
+        tokens = SimpleNamespace(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000)
+        callback = SimpleNamespace(token_cost_process=tokens)
+        call = _create_llm_wrapper(lambda self, *a, **kw: "answer", "crewai.llm.call")
+        call(llm, [{"role": "user", "content": "hi"}], callbacks=[callback])
+
+        assert _recorded_cost(metrics_recorder) == pytest.approx(3.0)
