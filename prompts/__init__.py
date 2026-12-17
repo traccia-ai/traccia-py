@@ -8,7 +8,6 @@ import random
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from traccia import client_config
 from traccia.prompts.cache import PromptCache
 from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime, resolve_credentials
 from traccia.prompts.compile import CompileError
