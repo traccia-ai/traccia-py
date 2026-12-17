@@ -59,10 +59,134 @@ def test_off_by_default_and_outside_govern():
     assert outbound_http.should_check(PROD_URL) is False
 
 
-def test_traccia_itself_is_never_checked():
+def test_user_code_to_the_traccia_host_is_checked():
+    """No hostname exemption: same origin, another path and another port are all checked."""
+    requests = pytest.importorskip("requests")
+    urls = [
+        "https://app.traccia.ai/api/v1/policy/check",  # same origin as the SDK's own calls
+        "https://app.traccia.ai/other/service",  # same host, another route
+        "https://app.traccia.ai:8443/admin",  # same host, another port
+    ]
+    session = requests.Session()
+    adapter = _redirecting_adapter(requests, {})
+    session.mount("https://", adapter)
+    checks = _Checks()
+    with _governed(), patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        for url in urls:
+            assert outbound_http.should_check(url) is True
+            session.get(url)
+    assert [url for _, _, url in checks.seen] == urls
+
+
+def test_sdk_traffic_is_not_checked():
     with _governed(), patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
-        assert outbound_http.should_check("https://app.traccia.ai/api/v1/policy/check") is False
+        with runtime_config.sdk_traffic():
+            assert outbound_http.should_check(PROD_URL) is False
+            assert outbound_http.should_check("https://app.traccia.ai/api/v1/policy/check") is False
         assert outbound_http.should_check(PROD_URL) is True
+
+
+def _fake_network(requests, body=b"{}"):
+    """Answer every requests call without the network; record (url, sdk_traffic marker)."""
+    sent = []
+
+    def send(self, request, **kwargs):
+        sent.append((request.url, runtime_config.is_sdk_traffic()))
+        response = requests.Response()
+        response.status_code, response._content, response.url = 200, body, request.url
+        response.request = request
+        response.headers["Content-Type"] = "application/json"
+        return response
+
+    return patch("requests.adapters.HTTPAdapter.send", send), sent
+
+
+def test_sdk_calls_through_patched_requests_are_not_checked():
+    """Policy check, settle, status, prompt and eval runtime calls are the SDK's own traffic."""
+    requests = pytest.importorskip("requests")
+    from traccia.eval import client as eval_client
+    from traccia.governance import policy
+    from traccia.prompts import client as prompts_client
+
+    network, sent = _fake_network(requests)
+    checks = _Checks()
+    with _governed(), network, patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        policy._http_session.post("https://app.traccia.ai/api/v1/policy/check", json={})
+        policy._http_session.get("https://app.traccia.ai/api/v1/agents/a/status")
+        policy._SdkSession().post("https://app.traccia.ai/api/v1/policy/settle", json={})
+        try:
+            prompts_client.fetch_prompt_runtime("p", api_key="key", prompt_api_base="https://app.traccia.ai")
+        except Exception:
+            pass  # the fake answer may not be a valid prompt; only the request matters
+        eval_client._request("GET", "/api/v1/eval-runtime/datasets/d", api_key="key",
+                             prompt_api_base="https://app.traccia.ai")
+    assert checks.seen == []
+    assert len(sent) == 5 and all(marked for _, marked in sent)
+
+
+def test_otlp_export_is_sdk_traffic_on_any_thread(monkeypatch):
+    """The exporter marks its own sends: a background thread inherits no ContextVar."""
+    requests = pytest.importorskip("requests")
+    monkeypatch.undo()  # conftest stubs the OTel export; run the real one against a fake network
+    import threading
+
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from traccia.exporter.otlp_exporter import OTLPExporter
+
+    exporter = OTLPExporter(endpoint="https://app.traccia.ai/v2/traces", api_key="key")
+    span = TracerProvider().get_tracer("t").start_span("work")
+    span.end()
+    network, sent = _fake_network(requests, body=b"")
+    checks = _Checks()
+    with network, patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        with _governed():
+            exporter._otel_exporter.export([span])  # e.g. a flush on the caller's thread
+        thread = threading.Thread(target=exporter._otel_exporter.export, args=([span],))
+        thread.start()
+        thread.join()
+    assert checks.seen == []
+    assert [marked for _, marked in sent] == [True, True]
+
+
+def test_batch_processor_export_is_sdk_traffic():
+    from traccia.processors.batch_processor import BatchSpanProcessor
+
+    seen = []
+
+    class Exporter:
+        def export(self, spans):
+            seen.append(runtime_config.is_sdk_traffic())
+            return True
+
+        def shutdown(self):
+            pass
+
+    processor = BatchSpanProcessor(Exporter())
+    try:
+        processor._export([])
+    finally:
+        processor.shutdown()
+    assert seen == [True]
+
+
+def test_policy_check_to_the_same_host_does_not_recurse():
+    """The real check goes out once, through the patched client, and the user call follows."""
+    requests = pytest.importorskip("requests")
+    from traccia.governance import pep
+
+    network, sent = _fake_network(requests, body=json.dumps(_decision()).encode())
+    creds = ("key", "https://app.traccia.ai/v2/traces")
+    with _governed(), network, patch("traccia.governance.pep._credentials", return_value=creds), \
+            patch("traccia.client_config.resolve_credentials", return_value=creds):
+        requests.get("https://app.traccia.ai:8443/admin")
+    assert [url for url, _ in sent] == [
+        f"https://app.traccia.ai{pep.CHECK_PATH}",
+        "https://app.traccia.ai:8443/admin",
+    ]
 
 
 def test_requests_checks_before_sending_and_denies():
@@ -371,9 +495,72 @@ def test_httpx_fingerprints_each_hop_and_leaves_a_stream_unread():
     prints = [p["context"]["input"]["request_fingerprint"] for p in checks.payloads]
     assert prints[0] == outbound_http.request_fingerprint("GET", "https://safe.example.com/start", "none", "key")
     assert prints[1] == outbound_http.request_fingerprint("GET", "https://safe.example.com/next", "none", "key")
-    # A generator body cannot be hashed without consuming it: it is marked, and still sent.
-    assert prints[2] == outbound_http.request_fingerprint("POST", "https://safe.example.com/upload", "unhashed", "key")
+    # A generator body cannot be hashed without consuming it: it gets a one-off fingerprint,
+    # and is still sent.
+    assert prints[2] != outbound_http.request_fingerprint("POST", "https://safe.example.com/upload", "unhashed", "key")
     assert sent[-1] == "https://safe.example.com/upload"
+
+
+def test_stream_bodies_never_share_a_fingerprint():
+    httpx = pytest.importorskip("httpx")
+    transport, _sent = _httpx_transport(httpx, {})
+    checks = _Inputs()
+    with _governed(), patch("traccia.governance.pep.check_policy", checks), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        with httpx.Client(transport=transport) as client:
+            for _ in range(2):
+                client.post("https://safe.example.com/upload", content=(c for c in [b"same"]))
+            for _ in range(2):
+                client.post("https://safe.example.com/upload", content=b"same")
+    prints = [p["context"]["input"]["request_fingerprint"] for p in checks.payloads]
+    assert prints[0] != prints[1]  # stream bodies: never equal, even for the same bytes
+    assert prints[2] == prints[3]  # byte bodies: bound to the exact body
+    url = "https://safe.example.com/upload"
+    assert outbound_http.request_fingerprint("POST", url, "unhashed", "key") != \
+        outbound_http.request_fingerprint("POST", url, "unhashed", "key")
+    assert outbound_http.request_fingerprint("POST", url, "none", "key") == \
+        outbound_http.request_fingerprint("POST", url, "none", "key")
+
+
+class _ApprovalServer:
+    """Simulates Traccia: an approved fingerprint lets that exact request through once more."""
+
+    def __init__(self):
+        self.approved, self.pending = set(), []
+
+    def __call__(self, *, action, context=None, resource=None):
+        fp = context["input"].get("request_fingerprint")
+        if fp in self.approved:
+            return _decision()
+        self.pending.append(fp)
+        raise ApprovalPending("held", approval_id=f"a{len(self.pending)}")
+
+    def approve_last(self):
+        self.approved.add(self.pending[-1])
+
+
+def test_an_approval_is_never_reused_for_a_stream_body():
+    httpx = pytest.importorskip("httpx")
+    transport, sent = _httpx_transport(httpx, {})
+    server = _ApprovalServer()
+    url = "https://api.prod.example.com/admin"
+    with _governed(), patch("traccia.governance.pep.check_policy", server), \
+            patch("traccia.client_config.resolve_credentials", return_value=TRACCIA):
+        with httpx.Client(transport=transport) as client:
+            # A byte body: approved once, the retry of the same request goes out.
+            with pytest.raises(ApprovalPending):
+                client.post(url, content=b"refund 10")
+            server.approve_last()
+            assert client.post(url, content=b"refund 10").status_code == 200
+            with pytest.raises(ApprovalPending):  # another body is another request
+                client.post(url, content=b"refund 9999")
+            # A stream body cannot be verified: its approval never matches a retry.
+            with pytest.raises(ApprovalPending):
+                client.post(url, content=(c for c in [b"refund 10"]))
+            server.approve_last()
+            with pytest.raises(ApprovalPending):
+                client.post(url, content=(c for c in [b"refund 10"]))
+    assert sent == [url]
 
 
 def test_httpx_fingerprints_a_known_body():

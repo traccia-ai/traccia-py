@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from traccia import client_config
+from traccia import client_config, runtime_config
 from traccia.governance import fail_mode
 from traccia.governance.config import gov_config
 
@@ -152,7 +152,18 @@ class _InFlightCoalescer:
 
 _status_cache = AgentStatusCache()
 _inflight = _InFlightCoalescer()
-_http_session = requests.Session()
+
+
+class _SdkSession(requests.Session):
+    """The SDK's own session to Traccia: its requests are never outbound-HTTP checked."""
+
+    def request(self, *args: Any, **kwargs: Any) -> requests.Response:
+        with runtime_config.sdk_traffic():
+            return super().request(*args, **kwargs)
+
+
+# Policy checks, settle, status and block reports all go through this session.
+_http_session = _SdkSession()
 
 
 def _derive_base_url(traces_endpoint: str) -> str:

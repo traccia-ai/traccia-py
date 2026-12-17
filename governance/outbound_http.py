@@ -20,15 +20,22 @@ With the destination goes ``request_fingerprint``: an HMAC-SHA256, keyed with th
 SDK's API key, of the method, the full URL (query included, user info and fragment
 removed) and a SHA-256 of the body. It is opaque to Traccia and binds an approval to
 the exact request a person approved: the same destination with another query or
-body is another request. The body hash is ``none`` without a body and ``unhashed``
-when the body is a stream that cannot be read without consuming it.
+body is another request. The body hash is ``none`` without a body.
+
+A body that cannot be read without consuming it (a file, generator or stream) cannot
+be verified. Its fingerprint then mixes in a fresh random nonce, so it never matches
+another request: an approval for such a call is never reused, and a retry is held for
+approval again. Traccia still sees the destination and method. To retry an approved
+call, send its body as ``bytes`` or ``str``.
 
 ``patch_status()`` reports which clients are actually checked. When outbound checks
 are on but an installed client could not be patched (an unsupported httpx version),
 a warning is logged once, and that client's requests are not checked.
 
-Requests to Traccia itself, and requests made while a check is running, are never
-checked. A deny raises ``AgentBlockedError`` and a held approval
+The SDK's own requests (policy checks, settle, OTLP export, prompt and eval
+runtime) run inside ``runtime_config.sdk_traffic()`` and are never checked. A request
+from user code is checked even when it goes to the Traccia host. Requests made while a
+check is running are never checked either. A deny raises ``AgentBlockedError`` and a held approval
 ``ApprovalPending`` before anything is sent. When Traccia gives no answer, the
 policy fail mode applies, as for every other check.
 """
@@ -40,10 +47,12 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from traccia import runtime_config
+from traccia.runtime_config import sdk_traffic  # noqa: F401  (re-exported)
 
 logger = logging.getLogger("traccia.governance")
 
@@ -72,24 +81,13 @@ def set_enabled(value: bool) -> None:
         patch_outbound_http()
 
 
-def _traccia_host() -> Optional[str]:
-    try:
-        from traccia import client_config
-
-        _key, endpoint = client_config.resolve_credentials()
-        return (urlsplit(endpoint).hostname or "").lower() if endpoint else None
-    except Exception:
-        return None
-
-
 def should_check(url: str) -> bool:
-    if _checking.get() or not enabled() or not runtime_config.pep_enabled():
+    """Whether to check this request. The SDK's own traffic is exempt; no host is."""
+    if _checking.get() or runtime_config.is_sdk_traffic():
         return False
-    host = (urlsplit(url).hostname or "").lower()
-    if not host:
+    if not enabled() or not runtime_config.pep_enabled():
         return False
-    traccia = _traccia_host()
-    return host != traccia
+    return bool(urlsplit(url).hostname)
 
 
 def sanitize_destination(url: str) -> str:
@@ -133,9 +131,15 @@ def _url_without_fragment(url: str) -> str:
 
 
 def request_fingerprint(method: str, url: str, body_hash: str, api_key: Optional[str]) -> Optional[str]:
-    """Opaque identity of one request, keyed with the API key. None without a key."""
+    """Opaque identity of one request, keyed with the API key. None without a key.
+
+    A body that could not be hashed (``unhashed``) gets a fresh random nonce, so its
+    fingerprint never matches another request and an approval for it is never reused.
+    """
     if not api_key:
         return None
+    if body_hash == UNHASHED:
+        body_hash = f"{UNHASHED}:{secrets.token_hex(16)}"
     message = "\n".join((str(method or "GET").upper(), _url_without_fragment(url), body_hash))
     return hmac.new(api_key.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
 

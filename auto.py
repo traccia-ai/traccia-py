@@ -1182,7 +1182,14 @@ def _initialize_metrics(
     # a per-interval delta instead of an ever-growing cumulative sum. This
     # keeps downstream aggregations (e.g. agent_metric_totals) linear in the
     # actual number of operations instead of exploding over time.
-    metric_exporter = OTLPMetricExporter(
+    class _SdkOTLPMetricExporter(OTLPMetricExporter):
+        """Marks each export as the SDK's own traffic, on the reader's thread too."""
+
+        def export(self, *args, **kwargs):
+            with runtime_config.sdk_traffic():
+                return super().export(*args, **kwargs)
+
+    metric_exporter = _SdkOTLPMetricExporter(
         endpoint=metrics_endpoint,
         headers=headers,
         preferred_temporality={

@@ -9,6 +9,7 @@ from uuid import UUID
 
 import requests
 
+from traccia import runtime_config
 from traccia.eval.errors import EvaluateError
 from traccia.prompts.client import resolve_credentials
 
@@ -31,9 +32,10 @@ def _request(
     key, base = resolve_credentials(api_key=api_key, prompt_api_base=prompt_api_base)
     url = f"{base}{path}"
     try:
-        resp = requests.request(
-            method, url, headers=_headers(key), json=json_body, timeout=timeout
-        )
+        with runtime_config.sdk_traffic():
+            resp = requests.request(
+                method, url, headers=_headers(key), json=json_body, timeout=timeout
+            )
     except requests.RequestException as exc:
         raise EvaluateError(f"Eval runtime request failed: {exc}") from exc
     if resp.status_code >= 400:
