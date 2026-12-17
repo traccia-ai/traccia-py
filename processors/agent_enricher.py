@@ -105,10 +105,10 @@ class AgentEnrichmentProcessor(SpanProcessor):
 
         # Look up static metadata
         meta = self.catalog.get(agent_id, {})
-        # If the resolved id is not in catalog but we have a single agent defined, use that entry
+        # If the resolved id is not in catalog but we have a single agent defined,
+        # use that entry for metadata without replacing the resolved id
         if not meta and self.single_agent_id:
-            agent_id = self.single_agent_id
-            meta = self.catalog.get(agent_id, {})
+            meta = self.catalog.get(self.single_agent_id, {})
 
         def set_if_missing(key: str, value: Any) -> None:
             if value is None:
