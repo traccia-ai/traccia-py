@@ -231,6 +231,12 @@ def test_declared_variables_do_not_hide_template_vars():
 def test_no_key_skips_cache_and_fetch_even_if_a_key_appears_mid_call(monkeypatch):
     """Without a key load_prompt must not fetch: the fetcher resolves credentials on its
     own, so a key set after the lookup would put a workspace prompt under the no-key entry."""
+    # A key from ~/.traccia/config.toml or ./traccia.toml must not leak into the test
+    monkeypatch.delenv("TRACCIA_PROMPT_API_BASE", raising=False)
+    monkeypatch.setattr(
+        "traccia.config.load_config",
+        lambda *a, **k: type("C", (), {"tracing": type("T", (), {"api_key": None, "endpoint": None})()})(),
+    )
     real_identity = prompts_mod.resolve_backend_identity
     calls = []
 
