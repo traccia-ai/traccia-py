@@ -687,6 +687,8 @@ def _argv_output(argv) -> Optional[str]:
     source = [str(item) for item in (sys.argv[1:] if argv is None else argv)]
     result = None
     for index, item in enumerate(source):
+        if item == "--":
+            break
         flag, sep, value = item.partition("=")
         if not (len(flag) > 2 and flag.startswith("--") and "--output".startswith(flag)):
             continue

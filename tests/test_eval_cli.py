@@ -194,3 +194,15 @@ def test_invalid_provider_keys_do_not_echo_the_secret(tmp_path, monkeypatch, cap
     assert "sk-test-secret" not in captured.err
     assert "sk-test-secret" not in body
     assert json.loads(body)["code"] == "bad_flags"
+
+
+def test_output_after_double_dash_is_not_used_for_summary(tmp_path):
+    out = tmp_path / "summary.json"
+    other = tmp_path / "other.json"
+    other.write_text("keep")
+    code = main(
+        ["eval", "task.py", f"--output={out}", "--dataset", "demo", "--", f"--output={other}"]
+    )
+    assert code == 2
+    assert json.loads(out.read_text())["code"] == "bad_flags"
+    assert other.read_text() == "keep"
