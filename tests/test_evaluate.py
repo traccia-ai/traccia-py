@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -9,6 +10,10 @@ import pytest
 from traccia.eval.builtins import run_builtin_scorer
 from traccia.eval.evaluate import EvaluateResult, bind_scorer_name, evaluate, _score_span_name
 from traccia.eval.errors import EvaluateError
+
+# The module, not the function: traccia.eval re-exports evaluate(), so on Python < 3.11
+# patch("traccia.eval.evaluate.x") would look x up on the function.
+evaluate_module = importlib.import_module("traccia.eval.evaluate")
 
 
 def test_builtin_exact_match():
@@ -27,6 +32,47 @@ def test_evaluate_empty_raises():
         evaluate("x", data=[], task=lambda inp: "y", persist=False, progress=False)
 
 
+def test_builtin_text_scorers_keep_unicode_strict_by_default():
+    # A model writes a curly apostrophe; the test expects the ASCII one.
+    assert run_builtin_scorer("contains", output="We don\u2019t offer that.", expected="don't")["passed"] is False
+    assert run_builtin_scorer("exact_match", output="4\u202fpm", expected="4 pm")["passed"] is False
+
+
+def test_builtin_text_scorers_normalize_unicode():
+    cfg = {"normalize_unicode": True}
+    # Curly apostrophe and quotes
+    assert run_builtin_scorer("contains", output="We don\u2019t offer a manicure.", expected="don't", config=cfg)["passed"]
+    assert run_builtin_scorer("contains", output="Say \u201cyes\u201d to book.", expected='"yes"', config=cfg)["passed"]
+    # Narrow no-break space (U+202F) and no-break space (U+00A0), as in "4 pm" written by a model
+    assert run_builtin_scorer("contains", output="Free at 4\u202fpm or 5\u00a0pm.", expected="4 pm", config=cfg)["passed"]
+    assert run_builtin_scorer("exact_match", output="4\u202fpm", expected="4 pm", config=cfg)["passed"]
+    # Full-width characters fold to ASCII
+    assert run_builtin_scorer("exact_match", output="\uff2f\uff2b", expected="OK", config=cfg)["passed"]
+    # Expected text can contain the look-alikes too
+    assert run_builtin_scorer("contains", output="don't", expected="don\u2019t", config=cfg)["passed"]
+    # A real difference still fails
+    assert run_builtin_scorer("contains", output="We do offer it.", expected="don't", config=cfg)["passed"] is False
+
+
+def test_builtin_normalize_unicode_maps_primes_before_nfkc():
+    # NFKC splits a double prime into two single primes, so the quote mapping has to run first.
+    cfg = {"normalize_unicode": True}
+    assert run_builtin_scorer("exact_match", output="6\u2033", expected='6"', config=cfg)["passed"]
+    assert run_builtin_scorer("contains", output="A 6\u2033 pipe.", expected='6" pipe', config=cfg)["passed"]
+    assert run_builtin_scorer("exact_match", output='6"', expected="6\u2033", config=cfg)["passed"]
+    assert run_builtin_scorer("exact_match", output="5\u2032 10\u2033", expected="5' 10\"", config=cfg)["passed"]
+    # The reversed double prime splits the same way under NFKC.
+    assert run_builtin_scorer("exact_match", output="\u2036quoted\u2036", expected='"quoted"', config=cfg)["passed"]
+    # A double prime is one quote, not two apostrophes.
+    assert run_builtin_scorer("exact_match", output="6\u2033", expected="6''", config=cfg)["passed"] is False
+
+
+def test_builtin_normalize_unicode_respects_case_sensitive():
+    cfg = {"normalize_unicode": True, "case_sensitive": True}
+    assert run_builtin_scorer("contains", output="Don\u2019t", expected="don't", config=cfg)["passed"] is False
+    assert run_builtin_scorer("contains", output="Don\u2019t", expected="Don't", config=cfg)["passed"]
+
+
 def test_builtin_stamps_type_and_scorer_name():
     scored = run_builtin_scorer("contains", output="hello world", expected="world")
     assert scored["type"] == "contains"
@@ -36,7 +82,7 @@ def test_builtin_stamps_type_and_scorer_name():
 
 
 def test_evaluate_local_only():
-    with patch("traccia.eval.evaluate._ensure_eval_tracing", return_value=True), patch(
+    with patch.object(evaluate_module, "_ensure_eval_tracing", return_value=True), patch(
         "traccia.get_tracer"
     ) as gt, patch("traccia.force_flush"):
         span = MagicMock()
@@ -75,7 +121,7 @@ def test_evaluate_local_only():
 
 
 def test_evaluate_skips_trace_id_without_export():
-    with patch("traccia.eval.evaluate._ensure_eval_tracing", return_value=False), patch(
+    with patch.object(evaluate_module, "_ensure_eval_tracing", return_value=False), patch(
         "traccia.get_tracer"
     ) as gt, patch("traccia.force_flush"):
         span = MagicMock()
@@ -98,7 +144,7 @@ def test_evaluate_skips_trace_id_without_export():
 
 
 def test_evaluate_error_isolation():
-    with patch("traccia.eval.evaluate._ensure_eval_tracing", return_value=True), patch(
+    with patch.object(evaluate_module, "_ensure_eval_tracing", return_value=True), patch(
         "traccia.get_tracer"
     ) as gt, patch("traccia.force_flush"):
         span = MagicMock()
@@ -132,7 +178,7 @@ def test_evaluate_error_isolation():
 
 
 def test_evaluate_prompt_label_and_expected_output_alias():
-    with patch("traccia.eval.evaluate._ensure_eval_tracing", return_value=False), patch(
+    with patch.object(evaluate_module, "_ensure_eval_tracing", return_value=False), patch(
         "traccia.get_tracer"
     ) as gt, patch("traccia.force_flush"):
         span = MagicMock()
@@ -177,7 +223,7 @@ def test_platform_jev_score_keeps_questions():
         "questions": [{"key": "grounded", "label": "Grounded", "passed": False, "score": 0.1}],
         "unsure": False,
     }
-    with patch("traccia.eval.evaluate.eval_client.score_remote", return_value=remote):
+    with patch.object(evaluate_module.eval_client, "score_remote", return_value=remote):
         scored = _run_scorer(
             "Answer Quality",
             row={"input": "q", "expected_output": "a"},
@@ -211,7 +257,7 @@ def test_platform_judge_score_omits_jev_fields():
         "latency_ms": 120,
         "cost_usd": 0.001,
     }
-    with patch("traccia.eval.evaluate.eval_client.score_remote", return_value=remote):
+    with patch.object(evaluate_module.eval_client, "score_remote", return_value=remote):
         scored = _run_scorer(
             "Helpfulness",
             row={"input": "q", "expected_output": "a"},
@@ -259,7 +305,7 @@ def test_score_span_name_and_judge_annotation():
 
 
 def _quiet_evaluate(**kwargs):
-    with patch("traccia.eval.evaluate._ensure_eval_tracing", return_value=False), patch(
+    with patch.object(evaluate_module, "_ensure_eval_tracing", return_value=False), patch(
         "traccia.get_tracer"
     ) as gt, patch("traccia.force_flush"):
         span = MagicMock()
@@ -322,8 +368,8 @@ def test_platform_builtin_keeps_fetched_identity():
         "scorer_snapshot_token": "token",
         "config": {},
     }
-    with patch("traccia.eval.evaluate.eval_client.fetch_scorer", return_value=fetched), patch(
-        "traccia.eval.evaluate.eval_client.score_remote"
+    with patch.object(evaluate_module.eval_client, "fetch_scorer", return_value=fetched), patch.object(
+        evaluate_module.eval_client, "score_remote"
     ) as remote:
         result = _quiet_evaluate(
             name="platform-builtin",

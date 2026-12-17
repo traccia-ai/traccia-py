@@ -35,6 +35,7 @@ class Span:
         parent_span_id: Optional[str] = None,
         name: Optional[str] = None,
         attributes: Optional[Dict[str, Any]] = None,
+        start_time_ns: Optional[int] = None,
     ) -> None:
         """
         Initialize span wrapper.
@@ -45,12 +46,17 @@ class Span:
             parent_span_id: Parent span ID (hex string, for compatibility)
             name: Span name as requested at start
             attributes: Attributes requested at start
+            start_time_ns: Start time (epoch nanoseconds); now if omitted
         """
         self._otel_span = otel_span
         self.tracer = tracer
         self.parent_span_id = parent_span_id
         self._ended = False
         self._activation_token = None
+        # Exceptions recorded explicitly on this span (kept by identity, for its lifetime).
+        # An exit doesn't record them again: wrappers like @observe record an exception
+        # and re-raise it inside the span's `with` block.
+        self._recorded_exceptions: list = []
         
         # Store tracer reference on OTel span for context retrieval
         otel_span._traccia_tracer = tracer
@@ -72,7 +78,7 @@ class Span:
         
         # Expose span properties for processor access
         self.name = getattr(otel_span, 'name', 'unknown')
-        self.start_time_ns = time.time_ns()
+        self.start_time_ns = start_time_ns if start_time_ns is not None else time.time_ns()
         self.end_time_ns: Optional[int] = None
         
         # Status
@@ -276,8 +282,20 @@ class Span:
             self._otel_span.record_exception(error)
         except Exception:
             pass
+        self._recorded_exceptions.append(error)
         
         self.set_status(SpanStatus.ERROR, str(error))
+
+    def record_escaping_exception(self, error: BaseException) -> None:
+        """Record an exception leaving the span, unless it was already recorded explicitly.
+
+        Used by every exit path. Explicit ``record_exception`` calls always record, so the
+        same exception recorded in two attempts still gives two events.
+        """
+        if any(seen is error for seen in self._recorded_exceptions):
+            self.set_status(SpanStatus.ERROR, str(error))
+            return
+        self.record_exception(error)
 
     def set_status(self, status: SpanStatus, description: Optional[str] = None) -> None:
         """Set the span status."""
@@ -300,9 +318,14 @@ class Span:
         except Exception:
             pass
 
-    def end(self) -> None:
+    def end(self, end_time_ns: Optional[int] = None) -> None:
         """
         End the span.
+
+        Args:
+            end_time_ns: End time (epoch nanoseconds) for work that finished earlier,
+                such as a framework callback delivered late; now if omitted. Never
+                earlier than the span's start.
         
         Enrichment processors run BEFORE span.end() (span is still mutable).
         Export processors run AFTER span.end() (OTel handles this automatically).
@@ -310,7 +333,7 @@ class Span:
         if self._ended:
             return
         
-        self.end_time_ns = time.time_ns()
+        self.end_time_ns = max(end_time_ns if end_time_ns is not None else time.time_ns(), self.start_time_ns)
         if self.status == SpanStatus.UNSET:
             self.status = SpanStatus.OK
             # Set status on OTel span as well
@@ -363,8 +386,8 @@ class Span:
     def __exit__(self, exc_type, exc, tb) -> bool:
         """Exit context manager."""
         try:
-            if exc:
-                self.record_exception(exc)
+            if exc is not None:
+                self.record_escaping_exception(exc)
             self.end()
         finally:
             if self._activation_token:
@@ -381,8 +404,8 @@ class Span:
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         """Exit async context manager."""
         try:
-            if exc:
-                self.record_exception(exc)
+            if exc is not None:
+                self.record_escaping_exception(exc)
             self.end()
         finally:
             if self._activation_token:

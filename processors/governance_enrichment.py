@@ -58,7 +58,7 @@ class GovernanceEnrichmentProcessor(SpanProcessor):
             span_id = ""
             if hasattr(span, "context"):
                 ctx = span.context
-                trace_id = format(ctx.trace_id, "032x") if ctx else ""
-                span_id = format(ctx.span_id, "016x") if ctx else ""
+                trace_id = ctx.trace_id if ctx else ""
+                span_id = ctx.span_id if ctx else ""
             payload = f"{trace_id}:{span_id}:{event_type}"
             span.set_attribute(G.INTEGRITY_HASH, hashlib.sha256(payload.encode()).hexdigest())

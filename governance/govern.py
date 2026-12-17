@@ -9,12 +9,35 @@ import os
 import warnings
 from typing import Any, Callable, Optional
 
-from traccia import observe, runtime_config
+from traccia import client_config, observe, runtime_config
 from traccia.governance import fail_mode
+from traccia.governance.config import gov_config
 from traccia.governance.evidence import governed_run
-from traccia.governance.policy import GovernanceConfigError, check_agent_status
+from traccia.governance.pep import run_off_loop
+from traccia.governance.policy import (
+    AgentBlockedError,
+    GovernanceConfigError,
+    check_agent_status,
+    check_agent_status_async,
+)
 
 logger = logging.getLogger("traccia.governance")
+_DEFAULT_CHECK_AGENT_STATUS = check_agent_status
+_MAX_REINIT_RECHECKS = 3
+
+
+def _status_check_snapshot(
+    override_id: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    aid = _resolve_govern_agent_id(override_id)
+    api_key, traces_endpoint = client_config.resolve_credentials()
+    return (
+        aid,
+        api_key,
+        traces_endpoint,
+        gov_config.status_check_endpoint,
+        gov_config.policy_fail_mode,
+    )
 
 
 def _resolve_govern_agent_id(explicit: Optional[str]) -> Optional[str]:
@@ -81,7 +104,7 @@ def govern(
         agent_name = attributes.get("agent.name")
         override_id = agent_id
 
-        def _enforce_or_warn() -> None:
+        def _enforce_or_warn() -> str:
             aid = _resolve_govern_agent_id(override_id)
             if not aid:
                 raise GovernanceConfigError(
@@ -89,25 +112,52 @@ def govern(
                     "@govern needs one to check policies; use @observe for tracing only."
                 )
             check_agent_status(aid, policy_fail_mode=local)
+            return aid
 
-        def _run_kwargs() -> dict:
+        async def _enforce_or_warn_async() -> str:
+            for _ in range(_MAX_REINIT_RECHECKS + 1):
+                before = _status_check_snapshot(override_id)
+                aid, api_key, traces_endpoint, _, _ = before
+                if not aid:
+                    raise GovernanceConfigError(
+                        "No agent_id on init, @govern, or TRACCIA_AGENT_ID. "
+                        "@govern needs one to check policies; use @observe for tracing only."
+                    )
+                if check_agent_status is _DEFAULT_CHECK_AGENT_STATUS:
+                    await check_agent_status_async(
+                        aid,
+                        policy_fail_mode=local,
+                        credentials=(api_key, traces_endpoint),
+                    )
+                else:
+                    await run_off_loop(functools.partial(check_agent_status, aid, policy_fail_mode=local))
+                if _status_check_snapshot(override_id) == before:
+                    return aid
+            raise AgentBlockedError(
+                "Traccia SDK configuration changed while checking agent status; stopping run.",
+                reasons=["config_changed"],
+            )
+
+        def _run_kwargs(checked_agent_id: Optional[str] = None) -> dict:
             kwargs: dict[str, Any] = {"pep_enabled": True, "pep_fail_mode": local}
             if override_id and str(override_id).strip():
                 kwargs["agent_id"] = str(override_id).strip()
+            elif checked_agent_id:
+                kwargs["agent_id"] = checked_agent_id
             if agent_name:
                 kwargs["agent_name"] = agent_name
             return kwargs
 
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
-            _enforce_or_warn()
-            with runtime_config.run_identity(**_run_kwargs()), governed_run():
+            checked_agent_id = _enforce_or_warn()
+            with runtime_config.run_identity(**_run_kwargs(checked_agent_id)), governed_run():
                 return observed_func(*args, **kwargs)
 
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
-            _enforce_or_warn()
-            with runtime_config.run_identity(**_run_kwargs()), governed_run():
+            checked_agent_id = await _enforce_or_warn_async()
+            with runtime_config.run_identity(**_run_kwargs(checked_agent_id)), governed_run():
                 return await observed_func(*args, **kwargs)
 
         return async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
