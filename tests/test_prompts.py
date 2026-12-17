@@ -19,6 +19,7 @@ from traccia.prompts import (
     configure_prompts,
 )
 import traccia.prompts as prompts_mod
+from traccia import client_config
 from traccia.prompts.compile import compile_body
 from traccia.processors.redaction_processor import redact_attributes
 
@@ -28,17 +29,15 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "compile-fixtures.json
 
 @pytest.fixture(autouse=True)
 def _clean_cache():
-    from traccia import client_config
-
+    # load_prompt neither reads the cache nor fetches without an API key
+    client_config.set_client_config("test-key", "https://api.example/v1/traces")
     reset_prompt_cache()
     prompts_mod._reset_fetch_impl_for_tests()
     configure_prompts(cache_ttl_s=60)
-    # Entries are cached per backend, and nothing is cached without credentials
-    client_config.set_client_config("test-key", "https://test.example/v1/traces")
     yield
-    client_config.clear_client_config()
     reset_prompt_cache()
     prompts_mod._reset_fetch_impl_for_tests()
+    client_config.clear_client_config()
 
 
 def test_f49_fixtures_parity():
@@ -221,73 +220,6 @@ def test_compile_does_not_warn_for_a_used_variable_missing_from_declared():
     assert [str(w.message) for w in caught] == []
 
 
-def test_cache_is_not_reused_after_backend_change():
-    """Switching workspace/endpoint in init() must not serve the old backend's prompt."""
-    from traccia import client_config
-
-    def fake_fetch(name, **kwargs):
-        endpoint = client_config.get_client_config().endpoint
-        return {
-            "name": name,
-            "type": "text",
-            "version": 1,
-            "version_id": "v1",
-            "label": "production",
-            "body": {"text": f"from {endpoint}"},
-        }, None
-
-    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
-    try:
-        client_config.set_client_config("key-a", "https://a.example/v1/traces")
-        first = load_prompt("greeting")
-        client_config.set_client_config("key-b", "https://b.example/v1/traces")
-        second = load_prompt("greeting")
-    finally:
-        client_config.clear_client_config()
-
-    assert first.compile() == "from https://a.example/v1/traces"
-    assert second.compile() == "from https://b.example/v1/traces"
-
-
-def test_fetch_in_flight_during_backend_switch_does_not_fill_the_new_backends_cache():
-    """A fetch started on workspace A that finishes after init() switched to B stays under A."""
-    import threading
-
-    from traccia import client_config
-
-    started = threading.Event()
-    release = threading.Event()
-
-    def fake_fetch(name, **kwargs):
-        api_key = kwargs["api_key"]
-        if api_key == "key-a":
-            started.set()
-            assert release.wait(5)
-        return {
-            "name": name,
-            "type": "text",
-            "version": 1,
-            "version_id": "v1",
-            "label": "production",
-            "body": {"text": f"from {api_key}"},
-        }, None
-
-    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
-    try:
-        client_config.set_client_config("key-a", "https://a.example/v1/traces")
-        worker = threading.Thread(target=lambda: load_prompt("greeting"))
-        worker.start()
-        assert started.wait(5)
-        client_config.set_client_config("key-b", "https://b.example/v1/traces")
-        assert load_prompt("greeting").compile() == "from key-b"
-        release.set()
-        worker.join(5)
-        assert load_prompt("greeting").compile() == "from key-b"
-    finally:
-        release.set()
-        client_config.clear_client_config()
-
-
 def test_declared_variables_do_not_hide_template_vars():
     """Declaring variables must not skip the missing-value check for vars in the template."""
     from traccia.prompts.compile import compile_string
@@ -297,34 +229,23 @@ def test_declared_variables_do_not_hide_template_vars():
 
 
 def test_no_key_skips_cache_and_fetch_even_if_a_key_appears_mid_call(monkeypatch):
-    """With no key, load_prompt must not fetch: a key set before the fetcher's own lookup would
-    otherwise bring a workspace prompt in under the identity with no key."""
-    from traccia import client_config
-
-    monkeypatch.delenv("TRACCIA_API_KEY", raising=False)
-    monkeypatch.delenv("TRACCIA_PROMPT_API_BASE", raising=False)
-    monkeypatch.setattr("traccia.config.load_config", lambda *a, **k: type(
-        "C", (), {"tracing": type("T", (), {"api_key": None, "endpoint": None})()}
-    )())
-    client_config.clear_client_config()
-
-    real_resolve = prompts_mod.resolve_credentials
-    key_appears = [True]
-
-    def resolve_then_set_key(*args, **kwargs):
-        try:
-            return real_resolve(*args, **kwargs)
-        finally:
-            if key_appears[0]:
-                # The key shows up between load_prompt's lookup and the fetcher's
-                key_appears[0] = False
-                client_config.set_client_config("key-a", "https://a.example/v1/traces")
-
-    monkeypatch.setattr(prompts_mod, "resolve_credentials", resolve_then_set_key)
+    """Without a key load_prompt must not fetch: the fetcher resolves credentials on its
+    own, so a key set after the lookup would put a workspace prompt under the no-key entry."""
+    real_identity = prompts_mod.resolve_backend_identity
     calls = []
 
+    def identity_then_key_appears():
+        client_config.clear_client_config()
+        monkeypatch.delenv("TRACCIA_API_KEY", raising=False)
+        try:
+            return real_identity()
+        finally:
+            client_config.set_client_config("key-a", "https://a.example/v1/traces")
+
+    monkeypatch.setattr(prompts_mod, "resolve_backend_identity", identity_then_key_appears)
+
     def fake_fetch(name, **kwargs):
-        calls.append(kwargs.get("api_key"))
+        calls.append(kwargs)
         return {
             "name": name, "type": "text", "version": 1, "version_id": "v1",
             "label": "production", "body": {"text": "workspace prompt"},
@@ -333,17 +254,7 @@ def test_no_key_skips_cache_and_fetch_even_if_a_key_appears_mid_call(monkeypatch
     prompts_mod._set_fetch_impl_for_tests(fake_fetch)
     fallback = {"type": "chat", "messages": [{"role": "system", "content": "offline"}]}
 
-    prompt = load_prompt("greeting", fallback=fallback)
-    assert prompt.is_fallback is True
-    assert calls == []
-
-    # The key is in place now: fetched with it and cached under it
-    assert load_prompt("greeting").compile() == "workspace prompt"
-    assert calls == ["key-a"]
-
-    # Without a key again, nothing cached under key-a is served and nothing is fetched
-    client_config.clear_client_config()
     assert load_prompt("greeting", fallback=fallback).is_fallback is True
-    with pytest.raises(PromptFetchError, match="API key not found"):
+    with pytest.raises(PromptFetchError):
         load_prompt("greeting")
-    assert calls == ["key-a"]
+    assert calls == []

@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import random
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from traccia.prompts.cache import PromptCache
-from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime, resolve_credentials
+from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime, resolve_backend_identity
 from traccia.prompts.compile import CompileError
 from traccia.prompts.prompt import LoadedPrompt
 
@@ -33,20 +32,30 @@ def configure_prompts(
         _cache_ttl_s = float(cache_ttl_s)
         _cache.ttl_seconds = _cache_ttl_s
     if prompt_api_base is not None:
-        _prompt_api_base = prompt_api_base.rstrip("/") or None
+        new_base = prompt_api_base.rstrip("/") or None
+        if new_base != _prompt_api_base:
+            # Another backend: entries cached for the old one must not be served.
+            _cache.clear()
+        _prompt_api_base = new_base
 
 
 def get_prompt_api_base() -> Optional[str]:
     return _prompt_api_base
 
 
-def _backend_id(backend: Tuple[str, str]) -> str:
-    """Cache keys carry no backend identity otherwise; a digest keeps the API key out of them."""
-    return hashlib.sha256("\0".join(backend).encode("utf-8")).hexdigest()[:16]
-
-
 def reset_prompt_cache() -> None:
     """Clear the in-process prompt cache (tests / process recycle)."""
+    _cache.clear()
+
+
+def _reset_prompt_backend() -> None:
+    """Forget the prompt_api_base override and every cached prompt.
+
+    stop_tracing() calls this, so a later init() with another backend, key or no
+    override starts clean instead of reusing the previous configuration.
+    """
+    global _prompt_api_base
+    _prompt_api_base = None
     _cache.clear()
 
 
@@ -86,25 +95,31 @@ def load_prompt(
     else:
         resolved_label = label
 
-    # Resolved once per call: the entry is stored under this backend, and the fetch (also a
-    # background refresh that runs later) uses these credentials even if init() switches meanwhile
-    try:
-        backend = resolve_credentials()
-    except PromptFetchError as exc:
-        # No key: skip the cache and the fetch. The fetcher would resolve credentials again,
-        # and a key set in between would fill the cache under an identity with no key
-        return _fallback_or_raise(name, resolved_label, fallback, exc)
-    key = _cache.make_key(name, label=resolved_label, version=version) + (_backend_id(backend),)
+    # Key by the backend this call would reach (base URL + API key fingerprint),
+    # so a configuration change never serves another backend's prompt.
+    api_key, base_url, namespace = resolve_backend_identity()
+
+    # No key: no cache lookup and no fetch. The fetcher resolves credentials
+    # again on its own, so a key set in between would cache that workspace's
+    # prompt under the no-key entry and later serve it to no-key calls.
+    if not api_key:
+        exc = PromptFetchError(
+            "Traccia API key not found. Call init(api_key=...) or set TRACCIA_API_KEY before load_prompt."
+        )
+        if fallback is not None:
+            logger.warning("load_prompt fallback used for '%s': %s", name, exc)
+            return LoadedPrompt.from_fallback(name, fallback, label=resolved_label)
+        raise exc
+    key = _cache.make_key(name, label=resolved_label, version=version, namespace=namespace)
+
+    # Pin the fetch to that backend: a background SWR refresh that runs after a
+    # configuration change must not store the new backend's prompt under this key.
+    pinned: Dict[str, Any] = {}
+    if api_key:
+        pinned = {"api_key": api_key, "prompt_api_base": base_url}
 
     def do_fetch() -> Tuple[Dict[str, Any], Optional[str]]:
-        api_key, base_url = backend
-        return _fetch_impl(
-            name,
-            label=resolved_label,
-            version=version,
-            api_key=api_key,
-            prompt_api_base=base_url,
-        )
+        return _fetch_impl(name, label=resolved_label, version=version, **pinned)
 
     if not force_refresh:
         cached = _cache.get(key)
@@ -114,7 +129,7 @@ def load_prompt(
                 return LoadedPrompt.from_payload(entry.payload, is_stale=False)
             # Stale-while-revalidate: serve last good, refresh in background
             _cache.stale_while_revalidate(key, do_fetch)
-            logger.info("prompt_stale_served: serving cached prompt for %s", key)
+            logger.info("prompt_stale_served: serving cached prompt for %s", key[1:])
             return LoadedPrompt.from_payload(entry.payload, is_stale=True)
 
     try:
@@ -128,22 +143,13 @@ def load_prompt(
             logger.warning("prompt_stale_served: fetch failed (%s); using last good cache", exc)
             return LoadedPrompt.from_payload(entry.payload, is_stale=True)
 
-        return _fallback_or_raise(name, resolved_label, fallback, exc)
+        if fallback is not None:
+            logger.warning("load_prompt fallback used for '%s': %s", name, exc)
+            return LoadedPrompt.from_fallback(name, fallback, label=resolved_label)
 
-
-def _fallback_or_raise(
-    name: str,
-    label: Optional[str],
-    fallback: Optional[Mapping[str, Any]],
-    exc: Exception,
-) -> LoadedPrompt:
-    if fallback is not None:
-        logger.warning("load_prompt fallback used for '%s': %s", name, exc)
-        return LoadedPrompt.from_fallback(name, fallback, label=label)
-
-    if isinstance(exc, PromptFetchError):
-        raise exc
-    raise PromptFetchError(str(exc)) from exc
+        if isinstance(exc, PromptFetchError):
+            raise
+        raise PromptFetchError(str(exc)) from exc
 
 
 def prefetch_prompts(

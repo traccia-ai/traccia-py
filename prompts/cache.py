@@ -10,7 +10,10 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger("traccia.prompts")
 
-CacheKey = Tuple[str, ...]  # (name, "label:production" | "version:12"[, backend id])
+# (backend namespace, name, "label:production" | "version:12"). The namespace is
+# "<base_url>|<api key fingerprint>", so two backends or workspaces never share
+# an entry for the same prompt name.
+CacheKey = Tuple[str, str, str]
 
 
 @dataclass
@@ -34,10 +37,17 @@ class PromptCache:
             self._entries.clear()
             self._refreshing.clear()
 
-    def make_key(self, name: str, *, label: Optional[str], version: Optional[int]) -> CacheKey:
+    def make_key(
+        self,
+        name: str,
+        *,
+        label: Optional[str],
+        version: Optional[int],
+        namespace: str = "",
+    ) -> CacheKey:
         if version is not None:
-            return (name, f"version:{version}")
-        return (name, f"label:{label or 'production'}")
+            return (namespace, name, f"version:{version}")
+        return (namespace, name, f"label:{label or 'production'}")
 
     def get(self, key: CacheKey) -> Optional[Tuple[CacheEntry, bool]]:
         """Return (entry, is_fresh) or None."""
