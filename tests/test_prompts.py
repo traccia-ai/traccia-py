@@ -296,31 +296,54 @@ def test_declared_variables_do_not_hide_template_vars():
         compile_string('{{foo}}', {'bar': 'B'}, required=['bar'])
 
 
-def test_nothing_is_cached_without_credentials(monkeypatch):
-    """A key that appears while the fetch runs must not leave a prompt under the key-less cache entry."""
+def test_no_key_skips_cache_and_fetch_even_if_a_key_appears_mid_call(monkeypatch):
+    """With no key, load_prompt must not fetch: a key set before the fetcher's own lookup would
+    otherwise bring a workspace prompt in under the identity with no key."""
     from traccia import client_config
 
     monkeypatch.delenv("TRACCIA_API_KEY", raising=False)
+    monkeypatch.delenv("TRACCIA_PROMPT_API_BASE", raising=False)
     monkeypatch.setattr("traccia.config.load_config", lambda *a, **k: type(
         "C", (), {"tracing": type("T", (), {"api_key": None, "endpoint": None})()}
     )())
     client_config.clear_client_config()
+
+    real_resolve = prompts_mod.resolve_credentials
+    key_appears = [True]
+
+    def resolve_then_set_key(*args, **kwargs):
+        try:
+            return real_resolve(*args, **kwargs)
+        finally:
+            if key_appears[0]:
+                # The key shows up between load_prompt's lookup and the fetcher's
+                key_appears[0] = False
+                client_config.set_client_config("key-a", "https://a.example/v1/traces")
+
+    monkeypatch.setattr(prompts_mod, "resolve_credentials", resolve_then_set_key)
     calls = []
 
     def fake_fetch(name, **kwargs):
         calls.append(kwargs.get("api_key"))
-        if len(calls) == 1:
-            # The key shows up between load_prompt's own lookup and the fetcher's
-            client_config.set_client_config("key-a", "https://a.example/v1/traces")
-            return {
-                "name": name, "type": "text", "version": 1, "version_id": "v1",
-                "label": "production", "body": {"text": "workspace prompt"},
-            }, None
-        raise PromptFetchError("no key")
+        return {
+            "name": name, "type": "text", "version": 1, "version_id": "v1",
+            "label": "production", "body": {"text": "workspace prompt"},
+        }, None
 
     prompts_mod._set_fetch_impl_for_tests(fake_fetch)
-    assert load_prompt("greeting").compile() == "workspace prompt"
-    client_config.clear_client_config()
     fallback = {"type": "chat", "messages": [{"role": "system", "content": "offline"}]}
+
     prompt = load_prompt("greeting", fallback=fallback)
     assert prompt.is_fallback is True
+    assert calls == []
+
+    # The key is in place now: fetched with it and cached under it
+    assert load_prompt("greeting").compile() == "workspace prompt"
+    assert calls == ["key-a"]
+
+    # Without a key again, nothing cached under key-a is served and nothing is fetched
+    client_config.clear_client_config()
+    assert load_prompt("greeting", fallback=fallback).is_fallback is True
+    with pytest.raises(PromptFetchError, match="API key not found"):
+        load_prompt("greeting")
+    assert calls == ["key-a"]

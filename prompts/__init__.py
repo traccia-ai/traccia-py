@@ -41,18 +41,8 @@ def get_prompt_api_base() -> Optional[str]:
     return _prompt_api_base
 
 
-def _resolve_backend() -> Optional[Tuple[str, str]]:
-    """(api_key, base_url) in effect now, or None when no key is configured."""
-    try:
-        return resolve_credentials()
-    except PromptFetchError:
-        return None
-
-
-def _backend_id(backend: Optional[Tuple[str, str]]) -> str:
+def _backend_id(backend: Tuple[str, str]) -> str:
     """Cache keys carry no backend identity otherwise; a digest keeps the API key out of them."""
-    if backend is None:
-        return ""
     return hashlib.sha256("\0".join(backend).encode("utf-8")).hexdigest()[:16]
 
 
@@ -99,12 +89,15 @@ def load_prompt(
 
     # Resolved once per call: the entry is stored under this backend, and the fetch (also a
     # background refresh that runs later) uses these credentials even if init() switches meanwhile
-    backend = _resolve_backend()
+    try:
+        backend = resolve_credentials()
+    except PromptFetchError as exc:
+        # No key: skip the cache and the fetch. The fetcher would resolve credentials again,
+        # and a key set in between would fill the cache under an identity with no key
+        return _fallback_or_raise(name, resolved_label, fallback, exc)
     key = _cache.make_key(name, label=resolved_label, version=version) + (_backend_id(backend),)
 
     def do_fetch() -> Tuple[Dict[str, Any], Optional[str]]:
-        if backend is None:
-            return _fetch_impl(name, label=resolved_label, version=version)
         api_key, base_url = backend
         return _fetch_impl(
             name,
@@ -114,11 +107,7 @@ def load_prompt(
             prompt_api_base=base_url,
         )
 
-    # Without credentials nothing is looked up or stored: an entry fetched once a key appears
-    # mid-call would otherwise sit under the key-less identity and be served to everyone without one
-    cacheable = backend is not None
-
-    if cacheable and not force_refresh:
+    if not force_refresh:
         cached = _cache.get(key)
         if cached is not None:
             entry, is_fresh = cached
@@ -131,23 +120,31 @@ def load_prompt(
 
     try:
         payload, etag = do_fetch()
-        if cacheable:
-            _cache.set(key, payload, etag=etag)
+        _cache.set(key, payload, etag=etag)
         return LoadedPrompt.from_payload(payload, is_stale=False)
     except Exception as exc:
-        cached = _cache.get(key) if cacheable else None
+        cached = _cache.get(key)
         if cached is not None:
             entry, _ = cached
             logger.warning("prompt_stale_served: fetch failed (%s); using last good cache", exc)
             return LoadedPrompt.from_payload(entry.payload, is_stale=True)
 
-        if fallback is not None:
-            logger.warning("load_prompt fallback used for '%s': %s", name, exc)
-            return LoadedPrompt.from_fallback(name, fallback, label=resolved_label)
+        return _fallback_or_raise(name, resolved_label, fallback, exc)
 
-        if isinstance(exc, PromptFetchError):
-            raise
-        raise PromptFetchError(str(exc)) from exc
+
+def _fallback_or_raise(
+    name: str,
+    label: Optional[str],
+    fallback: Optional[Mapping[str, Any]],
+    exc: Exception,
+) -> LoadedPrompt:
+    if fallback is not None:
+        logger.warning("load_prompt fallback used for '%s': %s", name, exc)
+        return LoadedPrompt.from_fallback(name, fallback, label=label)
+
+    if isinstance(exc, PromptFetchError):
+        raise exc
+    raise PromptFetchError(str(exc)) from exc
 
 
 def prefetch_prompts(
