@@ -28,10 +28,15 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "compile-fixtures.json
 
 @pytest.fixture(autouse=True)
 def _clean_cache():
+    from traccia import client_config
+
     reset_prompt_cache()
     prompts_mod._reset_fetch_impl_for_tests()
     configure_prompts(cache_ttl_s=60)
+    # Entries are cached per backend, and nothing is cached without credentials
+    client_config.set_client_config("test-key", "https://test.example/v1/traces")
     yield
+    client_config.clear_client_config()
     reset_prompt_cache()
     prompts_mod._reset_fetch_impl_for_tests()
 
@@ -281,3 +286,41 @@ def test_fetch_in_flight_during_backend_switch_does_not_fill_the_new_backends_ca
     finally:
         release.set()
         client_config.clear_client_config()
+
+
+def test_declared_variables_do_not_hide_template_vars():
+    """Declaring variables must not skip the missing-value check for vars in the template."""
+    from traccia.prompts.compile import compile_string
+
+    with pytest.raises(CompileError, match=r'Missing required variables: foo'):
+        compile_string('{{foo}}', {'bar': 'B'}, required=['bar'])
+
+
+def test_nothing_is_cached_without_credentials(monkeypatch):
+    """A key that appears while the fetch runs must not leave a prompt under the key-less cache entry."""
+    from traccia import client_config
+
+    monkeypatch.delenv("TRACCIA_API_KEY", raising=False)
+    monkeypatch.setattr("traccia.config.load_config", lambda *a, **k: type(
+        "C", (), {"tracing": type("T", (), {"api_key": None, "endpoint": None})()}
+    )())
+    client_config.clear_client_config()
+    calls = []
+
+    def fake_fetch(name, **kwargs):
+        calls.append(kwargs.get("api_key"))
+        if len(calls) == 1:
+            # The key shows up between load_prompt's own lookup and the fetcher's
+            client_config.set_client_config("key-a", "https://a.example/v1/traces")
+            return {
+                "name": name, "type": "text", "version": 1, "version_id": "v1",
+                "label": "production", "body": {"text": "workspace prompt"},
+            }, None
+        raise PromptFetchError("no key")
+
+    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
+    assert load_prompt("greeting").compile() == "workspace prompt"
+    client_config.clear_client_config()
+    fallback = {"type": "chat", "messages": [{"role": "system", "content": "offline"}]}
+    prompt = load_prompt("greeting", fallback=fallback)
+    assert prompt.is_fallback is True

@@ -114,7 +114,11 @@ def load_prompt(
             prompt_api_base=base_url,
         )
 
-    if not force_refresh:
+    # Without credentials nothing is looked up or stored: an entry fetched once a key appears
+    # mid-call would otherwise sit under the key-less identity and be served to everyone without one
+    cacheable = backend is not None
+
+    if cacheable and not force_refresh:
         cached = _cache.get(key)
         if cached is not None:
             entry, is_fresh = cached
@@ -127,10 +131,11 @@ def load_prompt(
 
     try:
         payload, etag = do_fetch()
-        _cache.set(key, payload, etag=etag)
+        if cacheable:
+            _cache.set(key, payload, etag=etag)
         return LoadedPrompt.from_payload(payload, is_stale=False)
     except Exception as exc:
-        cached = _cache.get(key)
+        cached = _cache.get(key) if cacheable else None
         if cached is not None:
             entry, _ = cached
             logger.warning("prompt_stale_served: fetch failed (%s); using last good cache", exc)
