@@ -206,7 +206,7 @@ schedule_delay_millis = 5000
 # Enable OpenTelemetry metrics emission (LLM & agent metrics)
 enable_metrics = true
 
-# Metrics endpoint URL (defaults to {traces_base}/v2/metrics). Override this to
+# Metrics endpoint URL (defaults to {{traces_base}}/v2/metrics). Override this to
 # send metrics to a different OTLP/HTTP endpoint (e.g. OTEL Collector):
 # metrics_endpoint = "http://localhost:4318/v1/metrics"
 
