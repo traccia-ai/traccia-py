@@ -242,3 +242,42 @@ def test_cache_is_not_reused_after_backend_change():
 
     assert first.compile() == "from https://a.example/v1/traces"
     assert second.compile() == "from https://b.example/v1/traces"
+
+
+def test_fetch_in_flight_during_backend_switch_does_not_fill_the_new_backends_cache():
+    """A fetch started on workspace A that finishes after init() switched to B stays under A."""
+    import threading
+
+    from traccia import client_config
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_fetch(name, **kwargs):
+        api_key = kwargs["api_key"]
+        if api_key == "key-a":
+            started.set()
+            assert release.wait(5)
+        return {
+            "name": name,
+            "type": "text",
+            "version": 1,
+            "version_id": "v1",
+            "label": "production",
+            "body": {"text": f"from {api_key}"},
+        }, None
+
+    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
+    try:
+        client_config.set_client_config("key-a", "https://a.example/v1/traces")
+        worker = threading.Thread(target=lambda: load_prompt("greeting"))
+        worker.start()
+        assert started.wait(5)
+        client_config.set_client_config("key-b", "https://b.example/v1/traces")
+        assert load_prompt("greeting").compile() == "from key-b"
+        release.set()
+        worker.join(5)
+        assert load_prompt("greeting").compile() == "from key-b"
+    finally:
+        release.set()
+        client_config.clear_client_config()

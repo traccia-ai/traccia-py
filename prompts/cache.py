@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger("traccia.prompts")
 
-CacheKey = Tuple[str, str]  # (name, "label:production" | "version:12")
+CacheKey = Tuple[str, ...]  # (name, "label:production" | "version:12"[, backend id])
 
 
 @dataclass

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import time
@@ -9,7 +10,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from traccia import client_config
 from traccia.prompts.cache import PromptCache
-from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime
+from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime, resolve_credentials
 from traccia.prompts.compile import CompileError
 from traccia.prompts.prompt import LoadedPrompt
 
@@ -20,7 +21,6 @@ _cache = PromptCache(ttl_seconds=_DEFAULT_TTL_S)
 _cache_ttl_s = _DEFAULT_TTL_S
 _prompt_api_base: Optional[str] = None
 _fetch_impl: Callable[..., Tuple[Dict[str, Any], Optional[str]]] = fetch_prompt_runtime
-_cache_backend: Optional[Tuple[Optional[str], Optional[client_config.ClientConfig]]] = None
 
 
 def configure_prompts(
@@ -41,13 +41,19 @@ def get_prompt_api_base() -> Optional[str]:
     return _prompt_api_base
 
 
-def _drop_cache_on_backend_change() -> None:
-    """Keys carry no backend identity, so a new key/endpoint/base must start cold."""
-    global _cache_backend
-    backend = (_prompt_api_base, client_config.get_client_config())
-    if backend != _cache_backend:
-        _cache.clear()
-        _cache_backend = backend
+def _resolve_backend() -> Optional[Tuple[str, str]]:
+    """(api_key, base_url) in effect now, or None when no key is configured."""
+    try:
+        return resolve_credentials()
+    except PromptFetchError:
+        return None
+
+
+def _backend_id(backend: Optional[Tuple[str, str]]) -> str:
+    """Cache keys carry no backend identity otherwise; a digest keeps the API key out of them."""
+    if backend is None:
+        return ""
+    return hashlib.sha256("\0".join(backend).encode("utf-8")).hexdigest()[:16]
 
 
 def reset_prompt_cache() -> None:
@@ -91,11 +97,22 @@ def load_prompt(
     else:
         resolved_label = label
 
-    _drop_cache_on_backend_change()
-    key = _cache.make_key(name, label=resolved_label, version=version)
+    # Resolved once per call: the entry is stored under this backend, and the fetch (also a
+    # background refresh that runs later) uses these credentials even if init() switches meanwhile
+    backend = _resolve_backend()
+    key = _cache.make_key(name, label=resolved_label, version=version) + (_backend_id(backend),)
 
     def do_fetch() -> Tuple[Dict[str, Any], Optional[str]]:
-        return _fetch_impl(name, label=resolved_label, version=version)
+        if backend is None:
+            return _fetch_impl(name, label=resolved_label, version=version)
+        api_key, base_url = backend
+        return _fetch_impl(
+            name,
+            label=resolved_label,
+            version=version,
+            api_key=api_key,
+            prompt_api_base=base_url,
+        )
 
     if not force_refresh:
         cached = _cache.get(key)
