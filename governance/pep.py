@@ -471,9 +471,14 @@ def settle_policy(
     """
     if not decision:
         return
-    reserved = (decision.get("obligations") or {}).get("reserved_usd")
+    obligations = decision.get("obligations") or {}
+    reserved = obligations.get("reserved_usd")
     if reserved is None:
         return
+    # The check's signed reservation id: the server settles exactly the counters that check
+    # charged, once, even if the policies or the key's environment changed in between.
+    # reserved_usd stays for servers that predate it.
+    reservation_id = obligations.get("reservation_id")
     if target is not None:
         api_key, endpoint, agent_id = target
     else:
@@ -491,6 +496,7 @@ def settle_policy(
                 "agent_id": agent_id,
                 "trace_id": trace_id,
                 "reserved_usd": reserved,
+                **({"reservation_id": reservation_id} if isinstance(reservation_id, str) and reservation_id else {}),
                 "actual_usd": actual_usd,
                 "release": release,
                 "model": model,

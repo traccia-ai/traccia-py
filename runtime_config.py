@@ -146,6 +146,26 @@ def get_env() -> Optional[str]:
     return _config["env"]
 
 
+# True while the SDK sends its own HTTP request (policy check, settle, OTLP export,
+# prompt and eval runtime). Outbound HTTP checks skip it; user code is still checked,
+# even to the Traccia host.
+_sdk_traffic: contextvars.ContextVar[bool] = contextvars.ContextVar("traccia_sdk_traffic", default=False)
+
+
+@contextmanager
+def sdk_traffic():
+    """Mark the HTTP requests sent inside this block as the SDK's own traffic."""
+    token = _sdk_traffic.set(True)
+    try:
+        yield
+    finally:
+        _sdk_traffic.reset(token)
+
+
+def is_sdk_traffic() -> bool:
+    return bool(_sdk_traffic.get())
+
+
 def pep_enabled() -> bool:
     return bool(_run_pep_enabled.get())
 

@@ -8,7 +8,7 @@ from urllib.parse import urlencode, urlparse
 
 import requests
 
-from traccia import client_config
+from traccia import client_config, runtime_config
 from traccia.config import DEFAULT_OTLP_TRACE_ENDPOINT
 
 logger = logging.getLogger("traccia.prompts")
@@ -92,7 +92,8 @@ def fetch_prompt_runtime(
     http = session or requests.Session()
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
     try:
-        resp = http.get(url, headers=headers, timeout=timeout)
+        with runtime_config.sdk_traffic():
+            resp = http.get(url, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
         raise PromptFetchError(f"Failed to fetch prompt '{name}': {exc}") from exc
 

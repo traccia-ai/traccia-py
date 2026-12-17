@@ -176,6 +176,21 @@ See [all policies](https://traccia.ai/docs/platform/policies/). Each one runs in
 
 If Traccia can't be reached, the check blocks the call by default. You can let calls through instead under **Settings → Policy Enforcement**, or locally with `init(policy_fail_mode="open")`. See [Governance in the SDK](https://traccia.ai/docs/sdk/governance/).
 
+To also check plain HTTP requests your agent sends (not only governed tools), pass `init(check_outbound_http=True)`. Each redirect hop is checked, so an Environment Boundary policy can stop an agent outside production from reaching a production URL.
+
+This covers two clients: `requests` (2.25 or later) and `httpx` (0.23 or later, sync and async). It works only when their hooks install. Other HTTP clients, such as `urllib`, `aiohttp` or `urllib3` used directly, are not checked. To see what is checked in your process, call `patch_status()` (also exported as `traccia.governance.outbound_http_status`):
+
+```python
+from traccia.governance.outbound_http import patch_status
+
+print(patch_status())
+# {'requests': 'patched', 'httpx': 'patched'}
+```
+
+Each client shows `patched` (checked), `not_installed` or `unsupported` (installed, but its requests are not checked). The SDK's own calls to Traccia are not checked. Your code's calls are checked, even to the Traccia host.
+
+An approval binds to the exact request: method, URL and body. A body sent as a stream, file or generator cannot be verified, so its approval is never reused. To retry an approved call, send the body as `bytes` or `str`.
+
 ### Can't add the SDK? Use the Gateway
 
 For an agent you can't change, such as a closed-source tool or an n8n workflow, point its OpenAI, Anthropic or Gemini client at the [Traccia Gateway](https://traccia.ai/docs/platform/gateway/): change the base URL and add two Traccia headers. You keep your own provider key. The Gateway checks each model call, but it can't see tools or the rest of the run:

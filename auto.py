@@ -53,6 +53,14 @@ def _configure_governance(config: dict, config_file: Optional[str]) -> None:
         policy_fail_mode=config.pop("policy_fail_mode", None),
         config_file=config_file,
     )
+    # TRC-307: check outbound HTTP requests under @govern (Environment Boundary).
+    check_outbound = config.pop("check_outbound_http", None)
+    from traccia.governance import outbound_http
+
+    if check_outbound is not None:
+        outbound_http.set_enabled(bool(check_outbound))
+    elif outbound_http.enabled():
+        outbound_http.patch_outbound_http()
 
 
 def init(
@@ -83,6 +91,10 @@ def init(
             policy_fail_mode ("open" or "closed"): overrides your Traccia setting for
             what @govern policy checks do when Traccia gives no answer. Default: follow
             the setting (Settings -> Policy Enforcement), else block.
+            check_outbound_http (bool): check every outbound HTTP request (and each
+            redirect hop) sent inside @govern against your policies before it is sent,
+            so an Environment Boundary policy can stop a non-production agent calling a
+            production URL. Default off; also TRACCIA_CHECK_OUTBOUND_HTTP=1.
         
     Returns:
         TracerProvider instance
@@ -1170,7 +1182,14 @@ def _initialize_metrics(
     # a per-interval delta instead of an ever-growing cumulative sum. This
     # keeps downstream aggregations (e.g. agent_metric_totals) linear in the
     # actual number of operations instead of exploding over time.
-    metric_exporter = OTLPMetricExporter(
+    class _SdkOTLPMetricExporter(OTLPMetricExporter):
+        """Marks each export as the SDK's own traffic, on the reader's thread too."""
+
+        def export(self, *args, **kwargs):
+            with runtime_config.sdk_traffic():
+                return super().export(*args, **kwargs)
+
+    metric_exporter = _SdkOTLPMetricExporter(
         endpoint=metrics_endpoint,
         headers=headers,
         preferred_temporality={
