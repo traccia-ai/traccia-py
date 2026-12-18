@@ -6,16 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-18
+
 ### Added
+- Idempotent tools: `@govern(as_type="tool", idempotent=True)` gives each call a stable key built from the agent, the tool name and its arguments (narrow it with `key_fields`, `key_types` and `key_extra`; share it across agents with `idempotency_scope="workspace"`). With an Idempotency Required policy in Block, a repeat of a finished call raises `IdempotencyRepeat` (`already_done` is True), a repeat while the first call is still running waits up to `in_flight_wait_s` and is then denied as in flight, and a repeat after a failure that may have happened is held until someone clears it in Traccia. The idempotency options are taken by `@govern(as_type="tool", ...)` only; `@observe` raises `TypeError` for them
+- `traccia.idempotency_key()` returns the running call's key. Pass it downstream (for example as a payment provider's `Idempotency-Key`) so a duplicate is dropped there too. An approval webhook carries the same key as `idempotency_key`
+- Raise `traccia.DefiniteFailure` from a tool, or list errors in `release_on`, when a call surely did not happen, so a retry runs at once. `release_unconfirmed=True` lets any retry run with the same key
 - Inside a `@govern` run, a tool listed on the dashboard's Idempotency Required policy is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), even if its code does not mark it. Dashboard settings override the code's; code-only options (`key_extra`, `release_on`, `unconfirmed_on`, `in_flight_wait_s`) are kept. A call missing a dashboard key field is unkeyable (logged once per tool)
 - The agent status request sends `X-Traccia-Caps: idempotency_tools`
 - A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
 - The `contains` and `exact_match` scorers take `normalize_unicode` in their config (default `False`). When it is set, the output and the expected text have curly quotes and primes mapped to ASCII quotes and are then NFKC-normalized before they are compared (mapping first keeps a double prime `″` a `"`, where NFKC alone would make it two single primes). Models often write `don’t` with a curly apostrophe or `4 pm` with a narrow no-break space; without the option, an expected `don't` or `4 pm` is not found and a correct answer fails. `case_sensitive` still applies after it
 
 ### Changed
-- **Breaking:** the idempotency options (`idempotent`, `key_fields`, `key_types`, `key_extra`, `idempotency_scope`, `unconfirmed_on`, `release_on`, `release_unconfirmed`, `in_flight_wait_s`) are taken by `@govern(as_type="tool", ...)` only; `@observe` raises `TypeError` for them
 - A `@govern(as_type="tool")` tool called inside a `@govern` run joins that run (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agent_id`, `policy_fail_mode` or `fail_open`
 - `check_agent_status()` called by your code no longer changes the current run's dashboard settings
+- Bundled prices are built from LiteLLM commit `e0e5fac` (5,647 models)
 
 ### Fixed
 - Spans enriched for governance now get `governance.integrity_hash`. Before, formatting the string trace and span IDs raised an error and the hash was silently left out
