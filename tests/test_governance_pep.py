@@ -2107,3 +2107,47 @@ def test_an_async_tool_that_returns_a_task_settles_when_the_task_ends(idem_serve
     asyncio.run(main())
     flush_pending_settles()
     assert _outcomes(idem_server) == ["unconfirmed"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"model": "gpt-4o", "input": "word " * 2000},
+        {"model": "gpt-4o", "input": [{"role": "user", "content": "word " * 2000}]},
+        {"model": "gpt-4o", "input": [{"role": "user", "content": [{"type": "input_text", "text": "word " * 2000}]}]},
+        {
+            "model": "gpt-4o",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "word " * 2000},
+            ],
+        },
+        {
+            "model": "gpt-4o",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": [{"type": "input_text", "text": "word " * 2000}],
+                },
+            ],
+        },
+    ],
+)
+def test_policy_check_estimates_responses_input_in_any_form(kwargs):
+    # Spend Cap prices the call from input_tokens; a list input= (the usual Responses API
+    # form) must be estimated like a string one, not sent as no estimate at all.
+    session = _reshape(dict(kwargs), {}, vendor="openai", api="responses")
+    assert session.post.call_args.kwargs["json"]["context"]["input_tokens"] >= 2000
+
+
+def test_policy_check_counts_images_in_a_list_form_tool_result():
+    # A tool result's content parts are counted like a message's: text by length, images
+    # by IMAGE_PROMPT_TOKENS each.
+    from traccia.governance.pep import IMAGE_PROMPT_TOKENS
+
+    output = [{"type": "input_image", "image_url": "data:image/png;base64," + "A" * 50000}]
+    kwargs = {"model": "gpt-4o", "input": [{"type": "function_call_output", "call_id": "c1", "output": output}]}
+    session = _reshape(kwargs, {}, vendor="openai", api="responses")
+    assert session.post.call_args.kwargs["json"]["context"]["input_tokens"] == IMAGE_PROMPT_TOKENS
