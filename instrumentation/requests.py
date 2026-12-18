@@ -65,10 +65,8 @@ def patch_requests() -> bool:
             "http.method": method,
             "http.url": url,
         }
-        headers = kwargs.get("headers")
-        if headers is None:
-            headers = {}
-            kwargs["headers"] = headers
+        headers = dict(kwargs.get("headers") or {})
+        kwargs["headers"] = headers
         current = get_current_span()
         if current:
             inject_traceparent(headers, current.context)
