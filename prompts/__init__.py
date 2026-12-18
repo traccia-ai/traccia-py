@@ -98,6 +98,18 @@ def load_prompt(
     # Key by the backend this call would reach (base URL + API key fingerprint),
     # so a configuration change never serves another backend's prompt.
     api_key, base_url, namespace = resolve_backend_identity()
+
+    # No key: no cache lookup and no fetch. The fetcher resolves credentials
+    # again on its own, so a key set in between would cache that workspace's
+    # prompt under the no-key entry and later serve it to no-key calls.
+    if not api_key:
+        exc = PromptFetchError(
+            "Traccia API key not found. Call init(api_key=...) or set TRACCIA_API_KEY before load_prompt."
+        )
+        if fallback is not None:
+            logger.warning("load_prompt fallback used for '%s': %s", name, exc)
+            return LoadedPrompt.from_fallback(name, fallback, label=resolved_label)
+        raise exc
     key = _cache.make_key(name, label=resolved_label, version=version, namespace=namespace)
 
     # Pin the fetch to that backend: a background SWR refresh that runs after a

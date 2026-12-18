@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `check_agent_status()` called by your code no longer changes the current run's dashboard settings
 
 ### Fixed
+- `load_prompt` without an API key no longer reads the prompt cache or fetches: the `fallback` applies, or `PromptFetchError` is raised. Before, a key that appeared between the lookup and the fetch let that workspace's prompt be cached under the no-key entry and later served to no-key calls
 - Spans enriched for governance now get `governance.integrity_hash`. Before, formatting the string trace and span IDs raised an error and the hash was silently left out
 - A `max_spans_per_second` below 1 no longer drops every span.
 - `load_prompt()` no longer returns a prompt cached from another backend or workspace (TRC-290). The prompt cache is keyed by the prompt-runtime base URL and a fingerprint of the API key, never the key itself, so changing `prompt_api_base`, the traces endpoint, the API key, or the `TRACCIA_*` environment variables fetches from the new backend instead of serving the previous one's template, and a failed fetch never falls back to another backend's last good copy. A background refresh of a stale prompt fetches from the backend it was cached for. `stop_tracing()` clears the prompt cache and forgets the `prompt_api_base` override, so a later `init()` without one derives the base from its own endpoint
