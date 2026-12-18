@@ -14,6 +14,13 @@ MODEL = "my-finetuned-model"
 # Per 1K tokens: 1000 prompt + 1000 completion tokens cost 3.0.
 OVERRIDE = {MODEL: {"prompt": 1.0, "completion": 2.0}}
 
+# One model name priced differently by two providers.
+SHARED_MODEL = "shared-model"
+PER_PROVIDER_OVERRIDE = {
+    "openai/shared-model": {"prompt": 1.0, "completion": 2.0},
+    "anthropic/shared-model": {"prompt": 10.0, "completion": 20.0},
+}
+
 
 class _Capture:
     def __init__(self):
@@ -27,7 +34,9 @@ class _Capture:
         pass
 
 
-class TestIntegrationCostMetricPricing(unittest.TestCase):
+class _CostMetricCase(unittest.TestCase):
+    pricing_override = OVERRIDE
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -54,12 +63,15 @@ class TestIntegrationCostMetricPricing(unittest.TestCase):
             enable_patching=False,
             enable_metrics=False,
             load_env=False,
-            pricing_override=OVERRIDE,
+            pricing_override=self.pricing_override,
         )
         self.addCleanup(stop_tracing)
 
     def recorded_costs(self):
         return [call.args[0] for call in self.recorder.record_cost.call_args_list]
+
+
+class TestIntegrationCostMetricPricing(_CostMetricCase):
 
     def test_langchain_cost_metric_uses_pricing_override(self):
         from langchain_core.outputs import LLMResult
@@ -99,6 +111,46 @@ class TestIntegrationCostMetricPricing(unittest.TestCase):
         )
 
         self.assertEqual(self.recorded_costs(), [3.0])
+
+
+class TestLangChainCostMetricPerProvider(_CostMetricCase):
+    pricing_override = PER_PROVIDER_OVERRIDE
+
+    def run_llm(self, class_name):
+        from langchain_core.outputs import LLMResult
+
+        from traccia.integrations.langchain.callback import TracciaCallbackHandler
+
+        handler = TracciaCallbackHandler()
+        run_id = uuid.uuid4()
+        handler.on_llm_start(
+            {"id": ["langchain", "chat_models", class_name]},
+            ["hello"],
+            run_id=run_id,
+            invocation_params={"model": SHARED_MODEL},
+        )
+        handler.on_llm_end(
+            LLMResult(
+                generations=[[]],
+                llm_output={"token_usage": {"prompt_tokens": 1000, "completion_tokens": 1000}},
+            ),
+            run_id=run_id,
+        )
+        stop_tracing()
+        [span] = self.capture.spans
+        return span
+
+    def check_provider(self, class_name, vendor, cost):
+        span = self.run_llm(class_name)
+        self.assertEqual(span.attributes["llm.vendor"], vendor)
+        self.assertEqual(span.attributes["llm.cost.usd"], cost)
+        self.assertEqual(self.recorded_costs(), [cost])
+
+    def test_cost_metric_uses_the_openai_price(self):
+        self.check_provider("ChatOpenAI", "openai", 3.0)
+
+    def test_cost_metric_uses_the_anthropic_price(self):
+        self.check_provider("ChatAnthropic", "anthropic", 30.0)
 
 
 if __name__ == "__main__":
