@@ -638,6 +638,15 @@ def _message_text(message: Any) -> tuple[str, int]:
             arguments = _get(_get(call, "function"), "arguments")
             if isinstance(arguments, str):
                 texts.append(arguments)
+    # Responses API input items carry tool calls and their results without a content field.
+    item_type = _get(message, "type")
+    item_text = None
+    if item_type == "function_call":
+        item_text = _get(message, "arguments")
+    elif item_type == "function_call_output":
+        item_text = _get(message, "output")
+    if isinstance(item_text, str):
+        texts.append(item_text)
     return "".join(texts), images
 
 
@@ -650,11 +659,15 @@ def _estimate_tokens(kwargs: Dict[str, Any]) -> Optional[int]:
     text = kwargs.get("prompt") or kwargs.get("input")
     blob = ""
     images = 0
+    if not isinstance(messages, (list, tuple)) and isinstance(text, (list, tuple)):
+        # The Responses API (and embeddings) take input= as a list of items or strings.
+        messages = text
     if isinstance(messages, (list, tuple)):
         parts = []
         for item in messages:
             message_text, message_images = _message_text(item)
-            parts.append(message_text)
+            if message_text:
+                parts.append(message_text)
             images += message_images
         blob = "\n".join(parts)
     elif isinstance(text, str):
