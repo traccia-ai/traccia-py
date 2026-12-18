@@ -612,17 +612,13 @@ def _get(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
-def _message_text(message: Any) -> tuple[str, int]:
-    """(text, image count) of one message: its content (a string or content parts) plus any
-    tool call arguments, which are part of the prompt when the conversation is sent back."""
-    if isinstance(message, str):
-        return message, 0
-    content = _get(message, "content")
-    texts = []
-    images = 0
+def _content_text(content: Any) -> tuple[list[str], int]:
+    """(texts, image count) of a content value: a string or a list of content parts."""
     if isinstance(content, str):
-        texts.append(content)
-    elif isinstance(content, (list, tuple)):
+        return [content], 0
+    texts: list[str] = []
+    images = 0
+    if isinstance(content, (list, tuple)):
         for part in content:
             if isinstance(part, str):
                 texts.append(part)
@@ -632,6 +628,15 @@ def _message_text(message: Any) -> tuple[str, int]:
                 texts.append(text)
             elif _get(part, "type") in _IMAGE_PART_TYPES:
                 images += 1
+    return texts, images
+
+
+def _message_text(message: Any) -> tuple[str, int]:
+    """(text, image count) of one message: its content (a string or content parts) plus any
+    tool call arguments, which are part of the prompt when the conversation is sent back."""
+    if isinstance(message, str):
+        return message, 0
+    texts, images = _content_text(_get(message, "content"))
     tool_calls = _get(message, "tool_calls")
     if isinstance(tool_calls, (list, tuple)):
         for call in tool_calls:
@@ -639,14 +644,16 @@ def _message_text(message: Any) -> tuple[str, int]:
             if isinstance(arguments, str):
                 texts.append(arguments)
     # Responses API input items carry tool calls and their results without a content field.
+    # A tool result's output is a string or, like content, a list of content parts.
     item_type = _get(message, "type")
-    item_text = None
     if item_type == "function_call":
-        item_text = _get(message, "arguments")
+        arguments = _get(message, "arguments")
+        if isinstance(arguments, str):
+            texts.append(arguments)
     elif item_type == "function_call_output":
-        item_text = _get(message, "output")
-    if isinstance(item_text, str):
-        texts.append(item_text)
+        output_texts, output_images = _content_text(_get(message, "output"))
+        texts.extend(output_texts)
+        images += output_images
     return "".join(texts), images
 
 
