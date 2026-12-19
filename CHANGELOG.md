@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- LangChain spans and metrics now use token counts from `AIMessage.usage_metadata` and streamed message chunks when result-wide usage is missing. This keeps provider-reported counts and costs accurate, including zero-token responses (#117).
+
 ## [0.1.37] - 2026-12-18
 
 ### Added
