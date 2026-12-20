@@ -308,3 +308,22 @@ def test_async_call_populates_span(monkeypatch, fake_tracer):
     assert resp.output_text == "The capital of France is Paris."
     span = fake_tracer.spans[-1]
     assert span.attributes["llm.usage.total_tokens"] == 24
+
+
+def test_sync_call_settles_computed_cost(monkeypatch, fake_tracer):
+    """A successful call must charge its reservation with the cost it recorded."""
+    from traccia.governance import pep
+
+    decision = {"effect": "allow", "obligations": {"reserved_usd": 0.5}}
+    settles = []
+    monkeypatch.setattr(pep, "enforce_llm_call", lambda kwargs, vendor=None: decision)
+    monkeypatch.setattr(pep, "finish_llm_call", lambda d, **kw: settles.append(kw))
+    monkeypatch.setattr(gemini_mod, "_compute_cost", lambda *a, **kw: 0.25)
+
+    sync_cls, async_cls = _make_fake_interaction_classes()
+    _install_primary_sdk(monkeypatch, sync_cls, async_cls)
+    assert patch_gemini() is True
+
+    sync_cls().create(model="models/gemini-flash-latest", input="hi")
+
+    assert settles == [{"actual_usd": 0.25}]
