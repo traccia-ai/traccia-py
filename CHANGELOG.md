@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- With no API key, `init()` no longer sends spans or metrics to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header, so prompt and completion text left the machine, the export failed after several retries, and the run printed export errors. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
+- The process no longer prints `shutdown can only be called once` at exit when metrics are enabled
+
 ## [0.1.36] - 2026-11-28
 
 ### Fixed
