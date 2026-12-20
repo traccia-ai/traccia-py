@@ -912,6 +912,12 @@ def stop_tracing(flush_timeout: Optional[float] = None) -> None:
     provider.shutdown()
     _flush_and_shutdown_metrics(flush_timeout)
     client_config.clear_client_config()
+    try:
+        from traccia.prompts import _reset_prompt_backend
+
+        _reset_prompt_backend()
+    except Exception:
+        pass
     _started = False
     _init_method = None
     _metrics_shutdown = True  # ensure flag set even if _flush_and_shutdown_metrics skipped

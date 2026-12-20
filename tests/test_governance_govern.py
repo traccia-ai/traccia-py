@@ -25,7 +25,7 @@ def test_govern_inherits_agent_id_from_init():
                 return "ok"
 
             assert run() == "ok"
-            check.assert_called_once_with("from-init", policy_fail_mode="closed")
+            check.assert_called_once_with("from-init", policy_fail_mode="closed", _store_settings=True)
     finally:
         runtime_config.set_agent_id(None)
 
@@ -39,7 +39,7 @@ def test_govern_explicit_agent_id_overrides_init():
                 return "ok"
 
             assert run() == "ok"
-            check.assert_called_once_with("override", policy_fail_mode=None)
+            check.assert_called_once_with("override", policy_fail_mode=None, _store_settings=True)
     finally:
         runtime_config.set_agent_id(None)
 
@@ -53,7 +53,7 @@ def test_govern_falls_back_to_env(monkeypatch):
             return "ok"
 
         assert run() == "ok"
-        check.assert_called_once_with("from-env", policy_fail_mode=None)
+        check.assert_called_once_with("from-env", policy_fail_mode=None, _store_settings=True)
 
 
 def test_govern_without_an_agent_id_is_a_configuration_error(monkeypatch):
@@ -118,4 +118,4 @@ def test_bare_govern_follows_the_traccia_setting(monkeypatch):
             return runtime_config.pep_fail_mode()
 
         assert run() is None                            # no override for the run
-        assert check.call_args.kwargs == {"policy_fail_mode": None}
+        assert check.call_args.kwargs == {"policy_fail_mode": None, "_store_settings": True}

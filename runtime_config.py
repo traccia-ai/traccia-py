@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextvars
 from contextlib import contextmanager
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 # Run-scoped identity (contextvars): when set, get_agent_id/get_agent_name/get_env return these
 # instead of the global _config. Used for parallel runs in one process without re-initing.
@@ -17,6 +17,9 @@ _run_pep_enabled: contextvars.ContextVar[bool] = contextvars.ContextVar("traccia
 # The @govern run's local fail mode override ("open"/"closed"), or None: use init's, else the
 # customer's setting (TRC-342). Per run, so concurrent runs never see each other's.
 _run_pep_fail_mode: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("traccia_run_pep_fail_mode", default=None)
+# The @govern run's dashboard idempotency settings; None outside a run that opened the slot.
+_run_idempotency_tools: contextvars.ContextVar[Optional[Dict[str, Dict[str, Any]]]] = contextvars.ContextVar(
+    "traccia_run_idempotency_tools", default=None)
 
 # Global runtime configuration state
 _config = {
@@ -155,6 +158,17 @@ def pep_fail_mode() -> Optional[str]:
     return _run_pep_fail_mode.get()
 
 
+def idempotency_tools() -> Dict[str, Dict[str, Any]]:
+    """The current @govern run's dashboard idempotency settings, {tool name: settings}, or {}."""
+    return _run_idempotency_tools.get() or {}
+
+
+def store_idempotency_tools(tools: Dict[str, Dict[str, Any]]) -> None:
+    """Keep the status check's settings for the current run; a no-op outside a run that opened the slot."""
+    if _run_idempotency_tools.get() is not None:
+        _run_idempotency_tools.set(dict(tools))
+
+
 def set_debug(value: bool) -> None:
     _config["debug"] = value
 
@@ -211,6 +225,7 @@ def run_identity(
     project_id: Optional[str] = None,
     pep_enabled: Optional[bool] = None,
     pep_fail_mode: Optional[str] = None,
+    idempotency_tools: Optional[Dict[str, Dict[str, Any]]] = None,
 ):
     """
     Context manager to set run-scoped agent identity for the current context (e.g. one request).
@@ -218,6 +233,7 @@ def run_identity(
     wrap each run with run_identity(agent_id=..., agent_name=..., env=...) so spans get the
     correct identity without calling init() again.
     On exit, run-scoped values are cleared (global init-time values are unchanged).
+    ``idempotency_tools`` opens the run's slot for its dashboard idempotency settings.
     """
     resets: List[tuple] = []  # (ContextVar, token)
     try:
@@ -235,6 +251,8 @@ def run_identity(
             resets.append((_run_pep_enabled, _run_pep_enabled.set(bool(pep_enabled))))
         if pep_fail_mode is not None:
             resets.append((_run_pep_fail_mode, _run_pep_fail_mode.set(pep_fail_mode)))
+        if idempotency_tools is not None:
+            resets.append((_run_idempotency_tools, _run_idempotency_tools.set(dict(idempotency_tools))))
         yield
     finally:
         for var, token in reversed(resets):

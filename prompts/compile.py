@@ -44,12 +44,14 @@ def compile_string(
     required: Optional[Sequence[str]] = None,
 ) -> Tuple[str, List[str]]:
     """Substitute {{vars}}. Missing required → CompileError. Unknown extras → warn names."""
-    req = list(required) if required is not None else extract_variable_names(template)
+    template_vars = extract_variable_names(template)
+    req = list(required) if required is not None else []
+    req += [n for n in template_vars if n not in req]
     missing = [n for n in req if n not in variables or variables[n] is None]
     if missing:
         raise CompileError(f"Missing required variables: {', '.join(missing)}")
 
-    used = set(extract_variable_names(template))
+    used = set(template_vars)
     extras = [k for k in variables.keys() if k not in used]
 
     def repl(match: re.Match[str]) -> str:
@@ -71,7 +73,10 @@ def compile_body(
     else:
         required = extract_from_body(prompt_type, body)
 
-    used = set(required or [])
+    # A variable is "used" when the template references it, even if the payload's
+    # declared variables list does not mention it. Otherwise a supplied value that
+    # was actually substituted would be reported as an unknown extra.
+    used = set(required or []) | set(extract_from_body(prompt_type, body))
 
     if prompt_type == "text":
         text, _ = compile_string(str(body.get("text") or ""), variables, required=required)

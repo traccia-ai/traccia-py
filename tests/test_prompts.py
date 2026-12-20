@@ -194,3 +194,31 @@ def test_prefetch_warms_cache():
     reset_calls = list(calls)
     load_prompt("a")
     assert calls == reset_calls  # cache hit
+
+
+def test_compile_does_not_warn_for_a_used_variable_missing_from_declared():
+    import warnings
+
+    prompt = LoadedPrompt.from_payload(
+        {
+            "id": "pid-extras",
+            "name": "greet",
+            "type": "text",
+            "body": {"text": "Hi {{name}} and {{extra}}"},
+            "variables": [{"name": "name"}],
+        }
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert prompt.compile(name="Ada", extra="X") == "Hi Ada and X"
+
+    assert [str(w.message) for w in caught] == []
+
+
+def test_declared_variables_do_not_hide_template_vars():
+    """Declaring variables must not skip the missing-value check for vars in the template."""
+    from traccia.prompts.compile import compile_string
+
+    with pytest.raises(CompileError, match=r'Missing required variables: foo'):
+        compile_string('{{foo}}', {'bar': 'B'}, required=['bar'])

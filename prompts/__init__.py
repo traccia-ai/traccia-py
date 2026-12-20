@@ -8,7 +8,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from traccia.prompts.cache import PromptCache
-from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime
+from traccia.prompts.client import PromptFetchError, fetch_prompt_runtime, resolve_backend_identity
 from traccia.prompts.compile import CompileError
 from traccia.prompts.prompt import LoadedPrompt
 
@@ -32,7 +32,11 @@ def configure_prompts(
         _cache_ttl_s = float(cache_ttl_s)
         _cache.ttl_seconds = _cache_ttl_s
     if prompt_api_base is not None:
-        _prompt_api_base = prompt_api_base.rstrip("/") or None
+        new_base = prompt_api_base.rstrip("/") or None
+        if new_base != _prompt_api_base:
+            # Another backend: entries cached for the old one must not be served.
+            _cache.clear()
+        _prompt_api_base = new_base
 
 
 def get_prompt_api_base() -> Optional[str]:
@@ -41,6 +45,17 @@ def get_prompt_api_base() -> Optional[str]:
 
 def reset_prompt_cache() -> None:
     """Clear the in-process prompt cache (tests / process recycle)."""
+    _cache.clear()
+
+
+def _reset_prompt_backend() -> None:
+    """Forget the prompt_api_base override and every cached prompt.
+
+    stop_tracing() calls this, so a later init() with another backend, key or no
+    override starts clean instead of reusing the previous configuration.
+    """
+    global _prompt_api_base
+    _prompt_api_base = None
     _cache.clear()
 
 
@@ -80,10 +95,19 @@ def load_prompt(
     else:
         resolved_label = label
 
-    key = _cache.make_key(name, label=resolved_label, version=version)
+    # Key by the backend this call would reach (base URL + API key fingerprint),
+    # so a configuration change never serves another backend's prompt.
+    api_key, base_url, namespace = resolve_backend_identity()
+    key = _cache.make_key(name, label=resolved_label, version=version, namespace=namespace)
+
+    # Pin the fetch to that backend: a background SWR refresh that runs after a
+    # configuration change must not store the new backend's prompt under this key.
+    pinned: Dict[str, Any] = {}
+    if api_key:
+        pinned = {"api_key": api_key, "prompt_api_base": base_url}
 
     def do_fetch() -> Tuple[Dict[str, Any], Optional[str]]:
-        return _fetch_impl(name, label=resolved_label, version=version)
+        return _fetch_impl(name, label=resolved_label, version=version, **pinned)
 
     if not force_refresh:
         cached = _cache.get(key)
@@ -93,7 +117,7 @@ def load_prompt(
                 return LoadedPrompt.from_payload(entry.payload, is_stale=False)
             # Stale-while-revalidate: serve last good, refresh in background
             _cache.stale_while_revalidate(key, do_fetch)
-            logger.info("prompt_stale_served: serving cached prompt for %s", key)
+            logger.info("prompt_stale_served: serving cached prompt for %s", key[1:])
             return LoadedPrompt.from_payload(entry.payload, is_stale=True)
 
     try:

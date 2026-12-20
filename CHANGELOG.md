@@ -10,6 +10,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - With no API key, `init()` no longer sends spans or metrics to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header, so prompt and completion text left the machine, the export failed after several retries, and the run printed export errors. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
 - The process no longer prints `shutdown can only be called once` at exit when metrics are enabled
 
+## [0.1.37] - 2026-12-18
+
+### Added
+- Idempotent tools: `@govern(as_type="tool", idempotent=True)` gives each call a stable key built from the agent, the tool name and its arguments (narrow it with `key_fields`, `key_types` and `key_extra`; share it across agents with `idempotency_scope="workspace"`). With an Idempotency Required policy in Block, a repeat of a finished call raises `IdempotencyRepeat` (`already_done` is True), a repeat while the first call is still running waits up to `in_flight_wait_s` and is then denied as in flight, and a repeat after a failure that may have happened is held until someone clears it in Traccia. The idempotency options are taken by `@govern(as_type="tool", ...)` only; `@observe` raises `TypeError` for them
+- `traccia.idempotency_key()` returns the running call's key. Pass it downstream (for example as a payment provider's `Idempotency-Key`) so a duplicate is dropped there too. An approval webhook carries the same key as `idempotency_key`
+- Raise `traccia.DefiniteFailure` from a tool, or list errors in `release_on`, when a call surely did not happen, so a retry runs at once. `release_unconfirmed=True` lets any retry run with the same key
+- Inside a `@govern` run, a tool listed on the dashboard's Idempotency Required policy is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), even if its code does not mark it. Dashboard settings override the code's; code-only options (`key_extra`, `release_on`, `unconfirmed_on`, `in_flight_wait_s`) are kept. A call missing a dashboard key field is unkeyable (logged once per tool)
+- The agent status request sends `X-Traccia-Caps: idempotency_tools`
+- A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
+- The `contains` and `exact_match` scorers take `normalize_unicode` in their config (default `False`). When it is set, the output and the expected text have curly quotes and primes mapped to ASCII quotes and are then NFKC-normalized before they are compared (mapping first keeps a double prime `″` a `"`, where NFKC alone would make it two single primes). Models often write `don’t` with a curly apostrophe or `4 pm` with a narrow no-break space; without the option, an expected `don't` or `4 pm` is not found and a correct answer fails. `case_sensitive` still applies after it
+
+### Changed
+- A `@govern(as_type="tool")` tool called inside a `@govern` run joins that run (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agent_id`, `policy_fail_mode` or `fail_open`
+- `check_agent_status()` called by your code no longer changes the current run's dashboard settings
+- Bundled prices are built from LiteLLM commit `e0e5fac` (5,647 models)
+
+### Fixed
+- Spans enriched for governance now get `governance.integrity_hash`. Before, formatting the string trace and span IDs raised an error and the hash was silently left out
+- A `max_spans_per_second` below 1 no longer drops every span.
+- `load_prompt()` no longer returns a prompt cached from another backend or workspace (TRC-290). The prompt cache is keyed by the prompt-runtime base URL and a fingerprint of the API key, never the key itself, so changing `prompt_api_base`, the traces endpoint, the API key, or the `TRACCIA_*` environment variables fetches from the new backend instead of serving the previous one's template, and a failed fetch never falls back to another backend's last good copy. A background refresh of a stale prompt fetches from the backend it was cached for. `stop_tracing()` clears the prompt cache and forgets the `prompt_api_base` override, so a later `init()` without one derives the base from its own endpoint
+- OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). When the Agents SDK leaves out one of the two times, the span lasts as long as the time between its start and end callbacks, so a recorded start is never paired with a callback time. A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
+
 ## [0.1.36] - 2026-11-28
 
 ### Fixed
@@ -42,6 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Bundled prices are built from LiteLLM commit `6245f94` (5,320 models). They are now refreshed and reviewed in each release instead of being downloaded while the release is built
 
 ### Fixed
+- OpenAI Responses spans record the response text as `llm.completion` and a `llm.finish_reason` (TRC-282). The text was read from the wrong part of `output` (parts of type `text` instead of the `output_text` parts inside `message` items), so a real response recorded no completion. `llm.completion` now matches the SDK's `response.output_text`, or the refusal text when the model only refused. `llm.finish_reason` uses the Chat Completions values: `stop`, `tool_calls` when the response ends with a function or custom tool call, `length` when `max_output_tokens` cut it off, and `content_filter`, which now reaches the provider content-filter guardrail finding as it does for Chat. Failed, cancelled and in-progress responses get no finish reason; `llm.response.status` still records them
 - `init(auto_start_trace=False)` and `init(auto_trace_name=...)` take effect when a `traccia.toml` is present; before, the config file's default (`True` / `"root"`) won over the argument. Not passed, they are still taken from the config file
 - The root span that `init()` starts is ended and exported at interpreter exit, `stop_tracing()`, `end_auto_trace()` and `trace()`. Before, it was never ended, so spans pointed to a parent that never arrived and the dashboard showed several roots in one trace. At exit, LLM calls still in flight are settled first, so they end inside it, and this also holds after `stop_tracing()` and a second `init()`
 - Ending the auto-started root from another thread or asyncio task, or while one of its children is the active span, no longer logs a context error or drops that child. The ended root is never used as a parent again; spans started where it is still current begin a new trace
