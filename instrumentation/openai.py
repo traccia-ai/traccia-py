@@ -269,98 +269,135 @@ def patch_openai() -> bool:
                 parts.append(f"{role}: {content}" if role else str(content))
         return "\n".join(parts) if parts else None
 
+    def _chat_attributes(args, kwargs):
+        model = kwargs.get("model") or _safe_get(args, "0.model", None)
+        messages_slim = _extract_messages(kwargs, args)
+        prompt_text = _extract_prompt_text(messages_slim) or _extract_prompt(kwargs, args)
+        attributes: Dict[str, Any] = {"llm.vendor": "openai"}
+        if model:
+            attributes["llm.model"] = model
+        if messages_slim:
+            # Convert messages to JSON string for OTel compatibility
+            import json
+            try:
+                attributes["llm.openai.messages"] = json.dumps(messages_slim)[:1000]
+            except Exception:
+                attributes["llm.openai.messages"] = str(messages_slim)[:1000]
+        if prompt_text:
+            attributes["llm.prompt"] = prompt_text
+        return model, attributes
+
+    def _record_chat_response(span, resp, model, t0) -> Optional[float]:
+        """Set the response attributes and metrics on *span*; return the call's cost."""
+        # capture model from response if not already set
+        resp_model = getattr(resp, "model", None) or (_safe_get(resp, "model"))
+        if resp_model and "llm.model" not in span.attributes:
+            span.set_attribute("llm.model", resp_model)
+        usage = getattr(resp, "usage", None) or (resp.get("usage") if isinstance(resp, dict) else None)
+        prompt_tokens_val = None
+        completion_tokens_val = None
+        if usage:
+            span.set_attribute("llm.usage.source", "provider_usage")
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                val = getattr(usage, k, None) if not isinstance(usage, dict) else usage.get(k)
+                if val is not None:
+                    span.set_attribute(f"llm.usage.{k}", val)
+                    if k == "prompt_tokens":
+                        prompt_tokens_val = val
+                    elif k == "completion_tokens":
+                        completion_tokens_val = val
+            if "llm.usage.prompt_tokens" in span.attributes:
+                span.set_attribute("llm.usage.prompt_source", "provider_usage")
+            if "llm.usage.completion_tokens" in span.attributes:
+                span.set_attribute("llm.usage.completion_source", "provider_usage")
+        finish_reason = _safe_get(resp, "choices.0.finish_reason")
+        if finish_reason:
+            span.set_attribute("llm.finish_reason", finish_reason)
+        completion = _safe_get(resp, "choices.0.message.content")
+        if completion:
+            span.set_attribute("llm.completion", completion)
+
+        # Record metrics
+        duration_val = time.perf_counter() - t0
+        cost_val = _compute_cost(
+            resp_model or model,
+            prompt_tokens_val,
+            completion_tokens_val
+        )
+        _record_llm_metrics(
+            model=resp_model or model,
+            prompt_tokens=prompt_tokens_val,
+            completion_tokens=completion_tokens_val,
+            duration=duration_val,
+            cost=cost_val
+        )
+        return cost_val
+
     def _wrap(create_fn: Callable):
         if getattr(create_fn, "_agent_trace_patched", False):
             return create_fn
 
         def wrapped_create(*args, **kwargs):
             tracer = _get_tracer("openai")
-            model = kwargs.get("model") or _safe_get(args, "0.model", None)
-            messages_slim = _extract_messages(kwargs, args)
-            prompt_text = _extract_prompt_text(messages_slim) or _extract_prompt(kwargs, args)
-            attributes: Dict[str, Any] = {"llm.vendor": "openai"}
-            if model:
-                attributes["llm.model"] = model
-            if messages_slim:
-                # Convert messages to JSON string for OTel compatibility
-                import json
-                try:
-                    attributes["llm.openai.messages"] = json.dumps(messages_slim)[:1000]
-                except Exception:
-                    attributes["llm.openai.messages"] = str(messages_slim)[:1000]
-            if prompt_text:
-                attributes["llm.prompt"] = prompt_text
+            model, attributes = _chat_attributes(args, kwargs)
             t0 = time.perf_counter()
             with tracer.start_as_current_span("llm.openai.chat.completions", attributes=attributes) as span:
                 decision = None
                 try:
                     from traccia.governance.pep import enforce_llm_call, finish_llm_call
-                    from traccia.governance.policy import AgentBlockedError
 
                     decision = enforce_llm_call(kwargs, vendor=attributes.get("llm.vendor"))
                     if kwargs.get("model") and kwargs.get("model") != model:
                         span.set_attribute("llm.model", kwargs["model"])
                     resp = create_fn(*args, **kwargs)
-                    # capture model from response if not already set
-                    resp_model = getattr(resp, "model", None) or (_safe_get(resp, "model"))
-                    if resp_model and "llm.model" not in span.attributes:
-                        span.set_attribute("llm.model", resp_model)
-                    usage = getattr(resp, "usage", None) or (resp.get("usage") if isinstance(resp, dict) else None)
-                    prompt_tokens_val = None
-                    completion_tokens_val = None
-                    if usage:
-                        span.set_attribute("llm.usage.source", "provider_usage")
-                        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                            val = getattr(usage, k, None) if not isinstance(usage, dict) else usage.get(k)
-                            if val is not None:
-                                span.set_attribute(f"llm.usage.{k}", val)
-                                if k == "prompt_tokens":
-                                    prompt_tokens_val = val
-                                elif k == "completion_tokens":
-                                    completion_tokens_val = val
-                        if "llm.usage.prompt_tokens" in span.attributes:
-                            span.set_attribute("llm.usage.prompt_source", "provider_usage")
-                        if "llm.usage.completion_tokens" in span.attributes:
-                            span.set_attribute("llm.usage.completion_source", "provider_usage")
-                    finish_reason = _safe_get(resp, "choices.0.finish_reason")
-                    if finish_reason:
-                        span.set_attribute("llm.finish_reason", finish_reason)
-                    completion = _safe_get(resp, "choices.0.message.content")
-                    if completion:
-                        span.set_attribute("llm.completion", completion)
-                    
-                    # Record metrics
-                    duration_val = time.perf_counter() - t0
-                    cost_val = _compute_cost(
-                        resp_model or model,
-                        prompt_tokens_val,
-                        completion_tokens_val
-                    )
-                    _record_llm_metrics(
-                        model=resp_model or model,
-                        prompt_tokens=prompt_tokens_val,
-                        completion_tokens=completion_tokens_val,
-                        duration=duration_val,
-                        cost=cost_val
-                    )
+                    cost_val = _record_chat_response(span, resp, model, t0)
                     finish_llm_call(decision, actual_usd=cost_val)
                     return resp
                 except Exception as exc:
                     try:
                         from traccia.governance.pep import finish_llm_call as _finish
-                        from traccia.governance.policy import AgentBlockedError as _Blocked
                         _finish(decision, release=True)
                     except Exception:
                         pass
-                    span.record_exception(exc)
-                    span.set_status(SpanStatus.ERROR, str(exc))
+                    _record_llm_error(span, exc, model)
+                    raise
+
+        wrapped_create._agent_trace_patched = True
+        return wrapped_create
+
+    def _wrap_async(create_fn: Callable):
+        if getattr(create_fn, "_agent_trace_patched", False):
+            return create_fn
+
+        async def wrapped_create(*args, **kwargs):
+            tracer = _get_tracer("openai")
+            model, attributes = _chat_attributes(args, kwargs)
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span("llm.openai.chat.completions", attributes=attributes) as span:
+                decision = None
+                target = None
+                try:
+                    from traccia.governance.pep import (
+                        enforce_llm_call_off_loop,
+                        finish_llm_call_in_background,
+                    )
+
+                    # Off the event loop, so a slow policy server delays no other task.
+                    decision, target = await enforce_llm_call_off_loop(kwargs, vendor=attributes.get("llm.vendor"))
+                    if kwargs.get("model") and kwargs.get("model") != model:
+                        span.set_attribute("llm.model", kwargs["model"])
+                    resp = await create_fn(*args, **kwargs)
+                    cost_val = _record_chat_response(span, resp, model, t0)
+                    finish_llm_call_in_background(decision, target=target, actual_usd=cost_val)
+                    return resp
+                except BaseException as exc:
+                    # BaseException too: a cancelled call releases its reservation.
                     try:
-                        from traccia.metrics.recorder import get_metrics_recorder
-                        rec = get_metrics_recorder()
-                        if rec:
-                            rec.record_exception(attributes={"gen_ai.system": "openai", "gen_ai.request.model": model or "unknown"})
+                        from traccia.governance.pep import finish_llm_call_in_background as _finish
+                        _finish(decision, target=target, release=True)
                     except Exception:
                         pass
+                    _record_llm_error(span, exc, model, str(exc) or type(exc).__name__)
                     raise
 
         wrapped_create._agent_trace_patched = True
@@ -393,6 +430,16 @@ def patch_openai() -> bool:
 
         if hasattr(Completions, "create"):
             Completions.create = _wrap(Completions.create)
+            patched_any = True
+    except Exception:
+        pass
+
+    # Async client: AsyncOpenAI().chat.completions.create
+    try:
+        from openai.resources.chat.completions import AsyncCompletions  # type: ignore
+
+        if hasattr(AsyncCompletions, "create"):
+            AsyncCompletions.create = _wrap_async(AsyncCompletions.create)
             patched_any = True
     except Exception:
         pass
@@ -455,30 +502,93 @@ def patch_openai_responses() -> bool:
         
         return None, None
 
+    def _responses_attributes(args, kwargs):
+        model = kwargs.get("model") or _safe_get(args, "0.model", None)
+        input_slim, prompt_text = _extract_responses_input(kwargs, args)
+
+        attributes: Dict[str, Any] = {
+            "llm.vendor": "openai",
+            "llm.api": "responses"
+        }
+        if model:
+            attributes["llm.model"] = model
+        if input_slim:
+            import json
+            try:
+                attributes["llm.openai.input"] = json.dumps(input_slim)[:1000]
+            except Exception:
+                attributes["llm.openai.input"] = str(input_slim)[:1000]
+        if prompt_text:
+            attributes["llm.prompt"] = prompt_text[:2000]
+        return model, attributes
+
+    def _record_responses_response(span, resp, model, t0) -> Optional[float]:
+        """Set the response attributes and metrics on *span*; return the call's cost."""
+        # Extract response details
+        resp_model = getattr(resp, "model", None) or _safe_get(resp, "model")
+        if resp_model and "llm.model" not in span.attributes:
+            span.set_attribute("llm.model", str(resp_model))
+
+        # Extract usage
+        usage = getattr(resp, "usage", None) or _safe_get(resp, "usage")
+        input_tokens_val = None
+        output_tokens_val = None
+        if usage:
+            span.set_attribute("llm.usage.source", "provider_usage")
+            input_tokens = getattr(usage, "input_tokens", None) or (usage.get("input_tokens") if isinstance(usage, dict) else None)
+            output_tokens = getattr(usage, "output_tokens", None) or (usage.get("output_tokens") if isinstance(usage, dict) else None)
+            total_tokens = getattr(usage, "total_tokens", None) or (usage.get("total_tokens") if isinstance(usage, dict) else None)
+
+            if input_tokens is not None:
+                span.set_attribute("llm.usage.prompt_tokens", input_tokens)
+                span.set_attribute("llm.usage.input_tokens", input_tokens)
+                span.set_attribute("llm.usage.prompt_source", "provider_usage")
+                input_tokens_val = input_tokens
+            if output_tokens is not None:
+                span.set_attribute("llm.usage.completion_tokens", output_tokens)
+                span.set_attribute("llm.usage.output_tokens", output_tokens)
+                span.set_attribute("llm.usage.completion_source", "provider_usage")
+                output_tokens_val = output_tokens
+            if total_tokens is not None:
+                span.set_attribute("llm.usage.total_tokens", total_tokens)
+
+        # Extract completion text
+        completion = _responses_completion(resp)
+        if completion:
+            span.set_attribute("llm.completion", completion[:2000])
+        finish_reason = _responses_finish_reason(resp)
+        if finish_reason:
+            span.set_attribute("llm.finish_reason", finish_reason)
+
+        # Extract status
+        status = getattr(resp, "status", None) or _safe_get(resp, "status")
+        if status:
+            span.set_attribute("llm.response.status", str(status))
+
+        # Record metrics
+        duration_val = time.perf_counter() - t0
+        cost_val = _compute_cost(
+            resp_model or model,
+            input_tokens_val,
+            output_tokens_val
+        )
+        _record_llm_metrics(
+            model=resp_model or model,
+            prompt_tokens=input_tokens_val,
+            completion_tokens=output_tokens_val,
+            duration=duration_val,
+            cost=cost_val
+        )
+        return cost_val
+
     def _wrap_responses(create_fn: Callable):
         if getattr(create_fn, "_agent_trace_patched", False):
             return create_fn
 
         async def wrapped_create(*args, **kwargs):
             tracer = _get_tracer("openai.responses")
-            model = kwargs.get("model") or _safe_get(args, "0.model", None)
-            input_slim, prompt_text = _extract_responses_input(kwargs, args)
-            
-            attributes: Dict[str, Any] = {
-                "llm.vendor": "openai",
-                "llm.api": "responses"
-            }
-            if model:
-                attributes["llm.model"] = model
-            if input_slim:
-                import json
-                try:
-                    attributes["llm.openai.input"] = json.dumps(input_slim)[:1000]
-                except Exception:
-                    attributes["llm.openai.input"] = str(input_slim)[:1000]
-            if prompt_text:
-                attributes["llm.prompt"] = prompt_text[:2000]
-            
+            model, attributes = _responses_attributes(args, kwargs)
+
             t0 = time.perf_counter()
             with tracer.start_as_current_span("llm.openai.responses", attributes=attributes) as span:
                 decision = None
@@ -494,62 +604,7 @@ def patch_openai_responses() -> bool:
                         kwargs, vendor=attributes.get("llm.vendor"), api=attributes.get("llm.api")
                     )
                     resp = await create_fn(*args, **kwargs)
-                    
-                    # Extract response details
-                    resp_model = getattr(resp, "model", None) or _safe_get(resp, "model")
-                    if resp_model and "llm.model" not in span.attributes:
-                        span.set_attribute("llm.model", str(resp_model))
-                    
-                    # Extract usage
-                    usage = getattr(resp, "usage", None) or _safe_get(resp, "usage")
-                    input_tokens_val = None
-                    output_tokens_val = None
-                    if usage:
-                        span.set_attribute("llm.usage.source", "provider_usage")
-                        input_tokens = getattr(usage, "input_tokens", None) or (usage.get("input_tokens") if isinstance(usage, dict) else None)
-                        output_tokens = getattr(usage, "output_tokens", None) or (usage.get("output_tokens") if isinstance(usage, dict) else None)
-                        total_tokens = getattr(usage, "total_tokens", None) or (usage.get("total_tokens") if isinstance(usage, dict) else None)
-                        
-                        if input_tokens is not None:
-                            span.set_attribute("llm.usage.prompt_tokens", input_tokens)
-                            span.set_attribute("llm.usage.input_tokens", input_tokens)
-                            span.set_attribute("llm.usage.prompt_source", "provider_usage")
-                            input_tokens_val = input_tokens
-                        if output_tokens is not None:
-                            span.set_attribute("llm.usage.completion_tokens", output_tokens)
-                            span.set_attribute("llm.usage.output_tokens", output_tokens)
-                            span.set_attribute("llm.usage.completion_source", "provider_usage")
-                            output_tokens_val = output_tokens
-                        if total_tokens is not None:
-                            span.set_attribute("llm.usage.total_tokens", total_tokens)
-                    
-                    # Extract completion text
-                    completion = _responses_completion(resp)
-                    if completion:
-                        span.set_attribute("llm.completion", completion[:2000])
-                    finish_reason = _responses_finish_reason(resp)
-                    if finish_reason:
-                        span.set_attribute("llm.finish_reason", finish_reason)
-
-                    # Extract status
-                    status = getattr(resp, "status", None) or _safe_get(resp, "status")
-                    if status:
-                        span.set_attribute("llm.response.status", str(status))
-                    
-                    # Record metrics
-                    duration_val = time.perf_counter() - t0
-                    cost_val = _compute_cost(
-                        resp_model or model,
-                        input_tokens_val,
-                        output_tokens_val
-                    )
-                    _record_llm_metrics(
-                        model=resp_model or model,
-                        prompt_tokens=input_tokens_val,
-                        completion_tokens=output_tokens_val,
-                        duration=duration_val,
-                        cost=cost_val
-                    )
+                    cost_val = _record_responses_response(span, resp, model, t0)
                     finish_llm_call_in_background(decision, target=target, actual_usd=cost_val)
                     return resp
                 except BaseException as exc:
@@ -560,15 +615,40 @@ def patch_openai_responses() -> bool:
                         _finish(decision, target=target, release=True)
                     except Exception:
                         pass
-                    span.record_exception(exc)
-                    span.set_status(SpanStatus.ERROR, str(exc) or type(exc).__name__)
+                    _record_llm_error(span, exc, model, str(exc) or type(exc).__name__)
+                    raise
+
+        wrapped_create._agent_trace_patched = True
+        return wrapped_create
+
+    def _wrap_responses_sync(create_fn: Callable):
+        if getattr(create_fn, "_agent_trace_patched", False):
+            return create_fn
+
+        def wrapped_create(*args, **kwargs):
+            tracer = _get_tracer("openai.responses")
+            model, attributes = _responses_attributes(args, kwargs)
+
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span("llm.openai.responses", attributes=attributes) as span:
+                decision = None
+                try:
+                    from traccia.governance.pep import enforce_llm_call, finish_llm_call
+
+                    decision = enforce_llm_call(
+                        kwargs, vendor=attributes.get("llm.vendor"), api=attributes.get("llm.api")
+                    )
+                    resp = create_fn(*args, **kwargs)
+                    cost_val = _record_responses_response(span, resp, model, t0)
+                    finish_llm_call(decision, actual_usd=cost_val)
+                    return resp
+                except Exception as exc:
                     try:
-                        from traccia.metrics.recorder import get_metrics_recorder
-                        rec = get_metrics_recorder()
-                        if rec:
-                            rec.record_exception(attributes={"gen_ai.system": "openai", "gen_ai.request.model": model or "unknown"})
+                        from traccia.governance.pep import finish_llm_call as _finish
+                        _finish(decision, release=True)
                     except Exception:
                         pass
+                    _record_llm_error(span, exc, model, str(exc) or type(exc).__name__)
                     raise
 
         wrapped_create._agent_trace_patched = True
@@ -597,9 +677,31 @@ def patch_openai_responses() -> bool:
     except Exception:
         pass
 
+    # Sync client: OpenAI().responses.create
+    try:
+        from openai.resources.responses import Responses
+        if hasattr(Responses, "create"):
+            Responses.create = _wrap_responses_sync(Responses.create)
+            patched_any = True
+    except Exception:
+        pass
+
     if patched_any:
         _responses_patched = True
     return patched_any
+
+
+def _record_llm_error(span: Any, exc: BaseException, model: Optional[str], description: Optional[str] = None) -> None:
+    """Mark *span* failed with *exc* and count the exception in the metrics."""
+    span.record_exception(exc)
+    span.set_status(SpanStatus.ERROR, str(exc) if description is None else description)
+    try:
+        from traccia.metrics.recorder import get_metrics_recorder
+        rec = get_metrics_recorder()
+        if rec:
+            rec.record_exception(attributes={"gen_ai.system": "openai", "gen_ai.request.model": model or "unknown"})
+    except Exception:
+        pass
 
 
 def _get_tracer(name: str):

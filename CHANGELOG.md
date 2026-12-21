@@ -6,14 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `AsyncOpenAI().chat.completions.create()` and `OpenAI().responses.create()` are traced. Before, only the sync chat and async Responses clients got a span, so calls on the other two recorded no tokens or cost (#116).
+- With no API key, `init()` no longer sends spans or metrics to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header, so prompt and completion text left the machine, the export failed after several retries, and the run printed export errors. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
+- The process no longer prints `shutdown can only be called once` at exit when metrics are enabled
+- The policy check sends an `input_tokens` estimate when `input=` is a list, the usual OpenAI Responses API form, counting messages, tool calls and tool results. Before, it sent none, so Spend Cap checked the call without its prompt size.
+- `load_prompt` without an API key no longer reads the prompt cache or fetches: the `fallback` applies, or `PromptFetchError` is raised. Before, a key that appeared between the lookup and the fetch let that workspace's prompt be cached under the no-key entry and later served to no-key calls
+- The `gen_ai.client.operation.cost` metric recorded by the LangChain and CrewAI integrations uses the active price table, so it includes `pricing_override` like span costs do. Before, a model priced only by an override had no cost metric, and an overridden model was recorded at the old price
+
+## [0.1.37] - 2026-12-18
+
 ### Added
+- Idempotent tools: `@govern(as_type="tool", idempotent=True)` gives each call a stable key built from the agent, the tool name and its arguments (narrow it with `key_fields`, `key_types` and `key_extra`; share it across agents with `idempotency_scope="workspace"`). With an Idempotency Required policy in Block, a repeat of a finished call raises `IdempotencyRepeat` (`already_done` is True), a repeat while the first call is still running waits up to `in_flight_wait_s` and is then denied as in flight, and a repeat after a failure that may have happened is held until someone clears it in Traccia. The idempotency options are taken by `@govern(as_type="tool", ...)` only; `@observe` raises `TypeError` for them
+- `traccia.idempotency_key()` returns the running call's key. Pass it downstream (for example as a payment provider's `Idempotency-Key`) so a duplicate is dropped there too. An approval webhook carries the same key as `idempotency_key`
+- Raise `traccia.DefiniteFailure` from a tool, or list errors in `release_on`, when a call surely did not happen, so a retry runs at once. `release_unconfirmed=True` lets any retry run with the same key
+- Inside a `@govern` run, a tool listed on the dashboard's Idempotency Required policy is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), even if its code does not mark it. Dashboard settings override the code's; code-only options (`key_extra`, `release_on`, `unconfirmed_on`, `in_flight_wait_s`) are kept. A call missing a dashboard key field is unkeyable (logged once per tool)
+- The agent status request sends `X-Traccia-Caps: idempotency_tools`
+- A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
 - The `contains` and `exact_match` scorers take `normalize_unicode` in their config (default `False`). When it is set, the output and the expected text have curly quotes and primes mapped to ASCII quotes and are then NFKC-normalized before they are compared (mapping first keeps a double prime `″` a `"`, where NFKC alone would make it two single primes). Models often write `don’t` with a curly apostrophe or `4 pm` with a narrow no-break space; without the option, an expected `don't` or `4 pm` is not found and a correct answer fails. `case_sensitive` still applies after it
 
+### Changed
+- A `@govern(as_type="tool")` tool called inside a `@govern` run joins that run (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agent_id`, `policy_fail_mode` or `fail_open`
+- `check_agent_status()` called by your code no longer changes the current run's dashboard settings
+- Bundled prices are built from LiteLLM commit `e0e5fac` (5,647 models)
+
 ### Fixed
-- `load_prompt` without an API key no longer reads the prompt cache or fetches: the `fallback` applies, or `PromptFetchError` is raised. Before, a key that appeared between the lookup and the fetch let that workspace's prompt be cached under the no-key entry and later served to no-key calls
 - Spans enriched for governance now get `governance.integrity_hash`. Before, formatting the string trace and span IDs raised an error and the hash was silently left out
 - A `max_spans_per_second` below 1 no longer drops every span.
 - `load_prompt()` no longer returns a prompt cached from another backend or workspace (TRC-290). The prompt cache is keyed by the prompt-runtime base URL and a fingerprint of the API key, never the key itself, so changing `prompt_api_base`, the traces endpoint, the API key, or the `TRACCIA_*` environment variables fetches from the new backend instead of serving the previous one's template, and a failed fetch never falls back to another backend's last good copy. A background refresh of a stale prompt fetches from the backend it was cached for. `stop_tracing()` clears the prompt cache and forgets the `prompt_api_base` override, so a later `init()` without one derives the base from its own endpoint
+- An `init()` without `prompt_api_base` (and no `TRACCIA_PROMPT_API_BASE`) clears the prompt-runtime override set by an earlier `init()` that did not start tracing, so `load_prompt()` derives the host from the new endpoint instead of sending the new API key to the old prompt host. `configure_prompts(prompt_api_base=None)` now clears the override too; leaving `prompt_api_base` out keeps it
 - OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). When the Agents SDK leaves out one of the two times, the span lasts as long as the time between its start and end callbacks, so a recorded start is never paired with a callback time. A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
 
 ## [0.1.36] - 2026-11-28

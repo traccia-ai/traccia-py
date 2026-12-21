@@ -206,7 +206,7 @@ schedule_delay_millis = 5000
 # Enable OpenTelemetry metrics emission (LLM & agent metrics)
 enable_metrics = true
 
-# Metrics endpoint URL (defaults to {traces_base}/v2/metrics). Override this to
+# Metrics endpoint URL (defaults to {{traces_base}}/v2/metrics). Override this to
 # send metrics to a different OTLP/HTTP endpoint (e.g. OTEL Collector):
 # metrics_endpoint = "http://localhost:4318/v1/metrics"
 
@@ -684,13 +684,21 @@ def experiment_name(explicit, dataset, script, environ=None) -> str:
 
 
 def _argv_output(argv) -> Optional[str]:
-    source = list(sys.argv[1:] if argv is None else argv)
-    if "--output" not in source:
-        return None
-    index = source.index("--output")
-    if index + 1 >= len(source) or str(source[index + 1]).startswith("-"):
-        return None
-    return str(source[index + 1])
+    source = [str(item) for item in (sys.argv[1:] if argv is None else argv)]
+    result = None
+    for index, item in enumerate(source):
+        if item == "--":
+            break
+        flag, sep, value = item.partition("=")
+        if not (len(flag) > 2 and flag.startswith("--") and "--output".startswith(flag)):
+            continue
+        if sep:
+            result = value or None
+        elif index + 1 < len(source) and not source[index + 1].startswith("-"):
+            result = source[index + 1]
+        else:
+            result = None
+    return result
 
 
 def _script_halted(path: str, exc: BaseException) -> int:

@@ -20,19 +20,29 @@ _cache_ttl_s = _DEFAULT_TTL_S
 _prompt_api_base: Optional[str] = None
 _fetch_impl: Callable[..., Tuple[Dict[str, Any], Optional[str]]] = fetch_prompt_runtime
 
+# Default of configure_prompts(prompt_api_base=...): "not passed", as opposed to None.
+_UNSET: Any = object()
+
 
 def configure_prompts(
     *,
     cache_ttl_s: Optional[float] = None,
-    prompt_api_base: Optional[str] = None,
+    prompt_api_base: Optional[str] = _UNSET,
 ) -> None:
-    """Update prompt client settings (called from init / start_tracing)."""
+    """Update prompt client settings (called from init / start_tracing).
+
+    Args:
+        cache_ttl_s: Prompt cache TTL in seconds. None keeps the current TTL.
+        prompt_api_base: Prompt-runtime base URL override. None clears it, so the
+            base is derived from the traces endpoint again; leave it out to keep
+            the current override.
+    """
     global _cache_ttl_s, _prompt_api_base
     if cache_ttl_s is not None:
         _cache_ttl_s = float(cache_ttl_s)
         _cache.ttl_seconds = _cache_ttl_s
-    if prompt_api_base is not None:
-        new_base = prompt_api_base.rstrip("/") or None
+    if prompt_api_base is not _UNSET:
+        new_base = (prompt_api_base or "").rstrip("/") or None
         if new_base != _prompt_api_base:
             # Another backend: entries cached for the old one must not be served.
             _cache.clear()
