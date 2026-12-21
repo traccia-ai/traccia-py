@@ -18,6 +18,7 @@ import traccia
 import traccia.prompts as prompts_mod
 from traccia import client_config
 from traccia.config import load_config
+from traccia.errors import ConfigError
 from traccia.prompts import (
     PromptFetchError,
     configure_prompts,
@@ -271,6 +272,63 @@ def test_background_refresh_stays_on_the_backend_it_was_started_for(backends):
     client_config.set_client_config(KEY_A, f"{BASE_A}/v1/traces")
     assert _text(load_prompt("greet")) == "Hello from A v2"
 
+
+
+
+def _failed_init(**kwargs) -> None:
+    """An init() that applies the prompt settings and then raises, so tracing never starts.
+
+    The next init() then runs in full instead of returning the running provider.
+    """
+    with pytest.raises(ConfigError):
+        traccia.init(
+            agent_id="agent-1", auto_start_trace=False, enable_patching=False,
+            use_otlp=False, **kwargs,
+        )
+
+
+def test_reinit_without_prompt_api_base_drops_the_old_override(backends):
+    """init(prompt_api_base=B) then init() with another key and none.
+
+    The new workspace's key must go to the host derived from the new endpoint, not to B.
+    """
+    _failed_init(api_key=KEY_A, prompt_api_base=BASE_B)
+    assert get_prompt_api_base() == BASE_B
+
+    traccia.init(
+        api_key=KEY_B, endpoint=f"{BASE_A}/v1/traces", agent_id="agent-1",
+        auto_start_trace=False, enable_patching=False,
+    )
+    assert get_prompt_api_base() is None
+    assert _text(load_prompt("greet")) == "Hello from A, workspace B"
+    assert backends.calls == [(BASE_A, KEY_B)]
+
+
+def test_reinit_still_takes_prompt_api_base_from_env(backends, monkeypatch):
+    """TRACCIA_PROMPT_API_BASE is the override when init() is given none."""
+    _failed_init(api_key=KEY_A, prompt_api_base=BASE_A)
+    assert get_prompt_api_base() == BASE_A
+
+    monkeypatch.setenv("TRACCIA_PROMPT_API_BASE", BASE_B)
+    traccia.init(
+        api_key=KEY_A, endpoint=f"{BASE_A}/v1/traces", agent_id="agent-1",
+        auto_start_trace=False, enable_patching=False,
+    )
+    assert get_prompt_api_base() == BASE_B
+    assert _text(load_prompt("greet")) == "Hello from B"
+    assert backends.calls == [(BASE_B, KEY_A)]
+
+def test_configure_prompts_keeps_or_clears_the_override(backends):
+    """Leaving prompt_api_base out keeps the override; passing None clears it."""
+    configure_prompts(prompt_api_base=BASE_B)
+    configure_prompts(cache_ttl_s=30)
+    assert get_prompt_api_base() == BASE_B
+
+    configure_prompts(prompt_api_base=None)
+    assert get_prompt_api_base() is None
+    client_config.set_client_config(KEY_A, f"{BASE_A}/v1/traces")
+    assert _text(load_prompt("greet")) == "Hello from A"
+    assert backends.calls == [(BASE_A, KEY_A)]
 
 # --- No regressions in normal caching ------------------------------------------
 
