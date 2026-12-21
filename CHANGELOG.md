@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- `AsyncOpenAI().chat.completions.create()` and `OpenAI().responses.create()` are traced. Before, only the sync chat and async Responses clients got a span, so calls on the other two recorded no tokens or cost (#116).
 - With no API key, `init()` no longer sends spans or metrics to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header, so prompt and completion text left the machine, the export failed after several retries, and the run printed export errors. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
 - The process no longer prints `shutdown can only be called once` at exit when metrics are enabled
 - The policy check sends an `input_tokens` estimate when `input=` is a list, the usual OpenAI Responses API form, counting messages, tool calls and tool results. Before, it sent none, so Spend Cap checked the call without its prompt size.
