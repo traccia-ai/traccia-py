@@ -362,11 +362,11 @@ class TracciaCallbackHandler(BaseCallbackHandler):
         usage = self._parse_usage(response)
         if usage:
             span.set_attribute("llm.usage.source", "provider_usage")
-            prompt_tokens = usage.get("prompt_tokens") or usage.get("input_tokens")
+            prompt_tokens = usage.get("prompt_tokens")
             if prompt_tokens is not None:
                 span.set_attribute("llm.usage.prompt_tokens", int(prompt_tokens))
                 span.set_attribute("llm.usage.prompt_source", "provider_usage")
-            completion_tokens = usage.get("completion_tokens") or usage.get("output_tokens")
+            completion_tokens = usage.get("completion_tokens")
             if completion_tokens is not None:
                 span.set_attribute("llm.usage.completion_tokens", int(completion_tokens))
                 span.set_attribute("llm.usage.completion_source", "provider_usage")
@@ -418,8 +418,8 @@ class TracciaCallbackHandler(BaseCallbackHandler):
             prompt_tokens = None
             completion_tokens = None
             if usage:
-                prompt_tokens = usage.get("prompt_tokens") or usage.get("input_tokens")
-                completion_tokens = usage.get("completion_tokens") or usage.get("output_tokens")
+                prompt_tokens = usage.get("prompt_tokens")
+                completion_tokens = usage.get("completion_tokens")
             
             model = span.attributes.get("llm.model") if hasattr(span, "attributes") else None
             vendor = span.attributes.get("llm.vendor", "langchain") if hasattr(span, "attributes") else "langchain"
@@ -536,59 +536,46 @@ class TracciaCallbackHandler(BaseCallbackHandler):
         return "\n".join(parts) if parts else ""
 
     def _parse_usage(self, response: LLMResult) -> Optional[Dict[str, Any]]:
-        """
-        Extract token usage from LLMResult.
-        Checks llm_output['token_usage'], llm_output['usage'], and generation_info.
-        """
-        usage = None
-        if response.llm_output:
-            for key in ("token_usage", "usage"):
-                if key in response.llm_output and response.llm_output[key]:
-                    raw = response.llm_output[key]
+        """Prefer result-wide usage, then check each generation for provider counts."""
+        output = response.llm_output or {}
+        for key in ("token_usage", "usage"):
+            usage = self._normalize_usage(output.get(key))
+            if usage:
+                return usage
+
+        for generations in response.generations:
+            for generation in generations:
+                message = getattr(generation, "message", None)
+                info = getattr(generation, "generation_info", None)
+                metadata = getattr(message, "response_metadata", None)
+                # Streamed chat results often carry usage only on the merged AIMessageChunk.
+                for raw in (
+                    getattr(message, "usage_metadata", None),
+                    info.get("usage_metadata") if isinstance(info, dict) else None,
+                    metadata.get("usage") if isinstance(metadata, dict) else None,
+                ):
                     usage = self._normalize_usage(raw)
                     if usage:
-                        break
-        if not usage and response.generations:
-            for gen_list in response.generations:
-                for chunk in gen_list:
-                    if getattr(chunk, "generation_info", None) and isinstance(
-                        chunk.generation_info, dict
-                    ):
-                        raw = chunk.generation_info.get("usage_metadata")
-                        if raw:
-                            usage = self._normalize_usage(raw)
-                            break
-                    msg = getattr(chunk, "message", None)
-                    if msg is not None:
-                        meta = getattr(msg, "response_metadata", None) or {}
-                        raw = meta.get("usage") if isinstance(meta, dict) else None
-                        if raw:
-                            usage = self._normalize_usage(raw)
-                            break
-                if usage:
-                    break
-        return usage
+                        return usage
+        return None
 
     @staticmethod
     def _normalize_usage(raw: Any) -> Optional[Dict[str, Any]]:
         """Normalize usage dict to prompt_tokens, completion_tokens, total_tokens."""
-        if raw is None:
-            return None
         if hasattr(raw, "__dict__"):
             raw = getattr(raw, "__dict__", raw)
         if not isinstance(raw, dict):
             return None
-        # Map common keys to Traccia/OpenAI style
-        prompt = raw.get("prompt_tokens") or raw.get("input_tokens") or raw.get("input")
-        completion = raw.get("completion_tokens") or raw.get("output_tokens") or raw.get("output")
-        total = raw.get("total_tokens") or raw.get("total")
-        if prompt is None and completion is None and total is None:
-            return None
+
         out: Dict[str, Any] = {}
-        if prompt is not None:
-            out["prompt_tokens"] = int(prompt) if not isinstance(prompt, list) else sum(prompt)
-        if completion is not None:
-            out["completion_tokens"] = int(completion) if not isinstance(completion, list) else sum(completion)
-        if total is not None:
-            out["total_tokens"] = int(total) if not isinstance(total, list) else sum(total)
-        return out if out else None
+        for key, aliases in (
+            ("prompt_tokens", ("prompt_tokens", "input_tokens", "input")),
+            ("completion_tokens", ("completion_tokens", "output_tokens", "output")),
+            ("total_tokens", ("total_tokens", "total")),
+        ):
+            for alias in aliases:
+                value = raw.get(alias)
+                if value is not None:
+                    out[key] = sum(value) if isinstance(value, list) else int(value)
+                    break
+        return out or None

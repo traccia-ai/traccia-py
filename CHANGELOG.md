@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The policy check sends an `input_tokens` estimate when `input=` is a list, the usual OpenAI Responses API form, counting messages, tool calls and tool results. Before, it sent none, so Spend Cap checked the call without its prompt size.
 - `load_prompt` without an API key no longer reads the prompt cache or fetches: the `fallback` applies, or `PromptFetchError` is raised. Before, a key that appeared between the lookup and the fetch let that workspace's prompt be cached under the no-key entry and later served to no-key calls
 - The `gen_ai.client.operation.cost` metric recorded by the LangChain and CrewAI integrations uses the active price table, so it includes `pricing_override` like span costs do. Before, a model priced only by an override had no cost metric, and an overridden model was recorded at the old price
+- LangChain spans and metrics now use token counts from `AIMessage.usage_metadata` and streamed message chunks when result-wide usage is missing. This keeps provider-reported counts and costs accurate, including zero-token responses (#117).
 
 ## [0.1.37] - 2026-12-18
 
