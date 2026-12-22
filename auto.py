@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import atexit
 import inspect
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Optional, Any
+from urllib.parse import urlparse
 
 from traccia.exporter import ConsoleExporter, FileExporter, OTLPExporter
 from traccia.config import DEFAULT_OTLP_TRACE_ENDPOINT
@@ -499,6 +501,15 @@ def start_tracing(
             },
         )
 
+    # With no API key, nothing is sent to Traccia: the request could not be
+    # authenticated, and the spans carry prompt and completion text. A custom
+    # endpoint (a local collector, Jaeger) still gets spans without a key.
+    if use_otlp and not exporter and not key and _is_traccia_endpoint(endpoint):
+        use_otlp = False
+        _warn_no_api_key()
+    if enable_metrics and not key and _is_traccia_endpoint(metrics_endpoint or endpoint):
+        enable_metrics = False
+
     # Set runtime config for auto-instrumentation
     runtime_config.set_auto_instrument_tools(auto_instrument_tools)
     runtime_config.set_tool_include(tool_include or [])
@@ -848,6 +859,11 @@ def _flush_and_shutdown_metrics(flush_timeout: Optional[float] = None) -> None:
         mp = otel_metrics.get_meter_provider()
         if mp is None:
             return
+        # OTel's own exit hook may have shut it down already (it runs before ours);
+        # a second shutdown() prints "shutdown can only be called once".
+        if getattr(mp, "_shutdown", False):
+            _metrics_shutdown = True
+            return
         timeout_ms = int((flush_timeout or 2.0) * 1000)
         if hasattr(mp, "force_flush"):
             mp.force_flush(timeout_millis=timeout_ms)
@@ -1025,6 +1041,21 @@ def _resolve_tenant_id(cli_value: Optional[str]) -> str:
 
 def _resolve_project_id(cli_value: Optional[str]) -> str:
     return cli_value or os.getenv("AGENT_DASHBOARD_PROJECT_ID") or "default-project"
+
+
+def _is_traccia_endpoint(url: Optional[str]) -> bool:
+    """True for no endpoint (the Traccia default) or a Traccia-hosted one."""
+    if not url:
+        return True
+    host = (urlparse(url).hostname or "").lower()
+    return host == "traccia.ai" or host.endswith(".traccia.ai")
+
+
+def _warn_no_api_key() -> None:
+    logging.getLogger(__name__).warning(
+        "Traccia: no API key set, so traces stay on this machine and are not sent to Traccia. "
+        "Set TRACCIA_API_KEY (or init(api_key=...)) to send them."
+    )
 
 
 def _combine_exporters(primary, secondary):

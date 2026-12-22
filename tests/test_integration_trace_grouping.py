@@ -147,6 +147,57 @@ class TestLangChainGrouping(_TracingTest):
         self.assertTrue(all(s.parent_span_id is None for s in spans))
         self.assertEqual(len({s.context.trace_id for s in spans}), 2)
 
+    def test_message_usage_drives_span_cost_and_metrics(self):
+        from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+        from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
+        from traccia.pricing_config import load_pricing
+        from traccia.processors.cost_engine import compute_cost
+
+        usage = {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}
+        reply = ChatGeneration(message=AIMessage(content="hello world", usage_metadata=usage))
+        # Both stream and astream hand the callback a merged generation with no llm_output.
+        streamed = ChatGenerationChunk(message=AIMessageChunk(content="hello world")) + ChatGenerationChunk(
+            message=AIMessageChunk(content="", usage_metadata=usage)
+        )
+        with unittest.mock.patch("traccia.metrics.recorder.get_metrics_recorder") as get_recorder:
+            for generation in (reply, streamed):
+                run_id = uuid.uuid4()
+                self.handler.on_chat_model_start(
+                    {}, [[HumanMessage(content="hi")]], run_id=run_id, metadata={"ls_model_name": "gpt-4o-mini"}
+                )
+                self.handler.on_llm_end(LLMResult(generations=[[generation]]), run_id=run_id)
+
+        spans = self.exported()
+        self.assertEqual(len(spans), 2)
+        expected = compute_cost("gpt-4o-mini", 1000, 500, load_pricing())
+        self.assertIsNotNone(expected)
+        for span in spans:
+            attrs = span.attributes
+            self.assertEqual(attrs["llm.usage.source"], "provider_usage")
+            self.assertEqual(attrs["llm.usage.prompt_tokens"], 1000)
+            self.assertEqual(attrs["llm.usage.completion_tokens"], 500)
+            self.assertEqual(attrs["llm.usage.total_tokens"], 1500)
+            self.assertEqual(attrs["llm.cost.usd"], expected)
+        recorder = get_recorder.return_value
+        self.assertEqual(recorder.record_cost.call_count, 2)
+        for call in recorder.record_cost.call_args_list:
+            self.assertEqual(call.args[0], expected)
+
+    def test_message_usage_preserves_zero_and_result_totals_take_priority(self):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, LLMResult
+
+        usage = {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}
+        generation = ChatGeneration(message=AIMessage(content="", usage_metadata=usage))
+        result = LLMResult(generations=[[generation]])
+        self.assertEqual(
+            self.handler._parse_usage(result),
+            {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
+        )
+        totals = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+        result.llm_output = {"token_usage": totals}
+        self.assertEqual(self.handler._parse_usage(result), totals)
+
     def _real_chain(self):
         from langchain_core.language_models.fake_chat_models import FakeListChatModel
         from langchain_core.runnables import RunnableLambda
