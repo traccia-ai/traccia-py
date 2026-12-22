@@ -327,3 +327,67 @@ def test_sync_call_settles_computed_cost(monkeypatch, fake_tracer):
     sync_cls().create(model="models/gemini-flash-latest", input="hi")
 
     assert settles == [{"actual_usd": 0.25}]
+
+
+def test_sync_reshaped_model_is_recorded_priced_and_settled(monkeypatch, fake_tracer):
+    """A policy reshape swaps kwargs["model"]; span, pricing, and Spend Cap must follow it."""
+    from traccia.governance import pep
+
+    def enforce(kwargs, vendor=None):
+        kwargs["model"] = "models/gemini-cheaper"
+        return {"effect": "reshape", "obligations": {"reserved_usd": 0.5}}
+
+    priced = []
+    settles = []
+    monkeypatch.setattr(pep, "enforce_llm_call", enforce)
+    monkeypatch.setattr(pep, "finish_llm_call", lambda d, **kw: settles.append(kw))
+    monkeypatch.setattr(
+        gemini_mod,
+        "_compute_cost",
+        lambda m, p, c: (
+            priced.append(m) or (0.02 if m == "models/gemini-cheaper" else 0.50)
+        ),
+    )
+
+    sync_cls, async_cls = _make_fake_interaction_classes()
+    _install_primary_sdk(monkeypatch, sync_cls, async_cls)
+    assert patch_gemini() is True
+
+    sync_cls().create(model="models/gemini-expensive", input="hi")
+
+    assert fake_tracer.spans[-1].attributes["llm.model"] == "models/gemini-cheaper"
+    assert priced == ["models/gemini-cheaper"]
+    assert settles == [{"actual_usd": 0.02}]
+
+
+def test_async_reshaped_model_is_recorded_priced_and_settled(monkeypatch, fake_tracer):
+    """An async policy reshape must also update span, pricing, and background Spend Cap settlement."""
+    from traccia.governance import pep
+
+    async def enforce_off_loop(kwargs, vendor=None):
+        kwargs["model"] = "models/gemini-cheaper"
+        return {"effect": "reshape", "obligations": {"reserved_usd": 0.5}}, "target-1"
+
+    priced = []
+    settles = []
+    monkeypatch.setattr(pep, "enforce_llm_call_off_loop", enforce_off_loop)
+    monkeypatch.setattr(
+        pep, "finish_llm_call_in_background", lambda d, **kw: settles.append(kw)
+    )
+    monkeypatch.setattr(
+        gemini_mod,
+        "_compute_cost",
+        lambda m, p, c: (
+            priced.append(m) or (0.02 if m == "models/gemini-cheaper" else 0.50)
+        ),
+    )
+
+    sync_cls, async_cls = _make_fake_interaction_classes()
+    _install_primary_sdk(monkeypatch, sync_cls, async_cls)
+    assert patch_gemini() is True
+
+    asyncio.run(async_cls().create(model="models/gemini-expensive", input="hi"))
+
+    assert fake_tracer.spans[-1].attributes["llm.model"] == "models/gemini-cheaper"
+    assert priced == ["models/gemini-cheaper"]
+    assert settles == [{"target": "target-1", "actual_usd": 0.02}]
