@@ -1177,6 +1177,15 @@ class TestSuppression:
         missing_cats = {m.category for m in summary.missing_categories}
         assert GuardrailCategory.TOOL_PERMISSION not in missing_cats
 
+    def test_suppress_accepts_guardrail_category_enum_members(self):
+        """suppress_missing accepts GuardrailCategory members as well as strings."""
+        spans = [{
+            "span.type": "tool",
+            "traccia.guardrail.suppress_missing": [GuardrailCategory.TOOL_PERMISSION],
+        }]
+        summary = evaluate_run(spans, ["s1"], [])
+        assert [m.category.value for m in summary.missing_categories] == []
+
     def test_suppression_does_not_remove_detected_findings(self):
         """Suppressing a missing category does not affect detected findings."""
         spans, ids = self._llm_tool_spans()

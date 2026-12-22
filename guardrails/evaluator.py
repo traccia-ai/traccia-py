@@ -8,6 +8,7 @@ observed capabilities require.
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any, Dict, List, Set
 
 from traccia.guardrails.constants import (
@@ -34,6 +35,11 @@ from traccia.guardrails.schema import (
 # ---------------------------------------------------------------------------
 # Capability inference
 # ---------------------------------------------------------------------------
+
+def _category_value(value: Any) -> str:
+    """Return the string value of a suppression entry (enum member or string)."""
+    return value.value if isinstance(value, Enum) else str(value)
+
 
 class _Capabilities:
     """Capabilities observed across all spans of a run."""
@@ -191,10 +197,10 @@ def evaluate_run(
         if suppress_val:
             # Accept either a list/tuple or a comma-separated string
             if isinstance(suppress_val, (list, tuple)):
-                suppressed_cats.update(str(v) for v in suppress_val)
+                suppressed_cats.update(_category_value(v) for v in suppress_val)
             else:
                 suppressed_cats.update(
-                    s.strip() for s in str(suppress_val).split(",") if s.strip()
+                    s.strip() for s in _category_value(suppress_val).split(",") if s.strip()
                 )
 
     # 2. Dedupe findings; optionally drop Tier C for summary (matches processor behavior)
