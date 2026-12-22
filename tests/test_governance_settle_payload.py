@@ -105,6 +105,34 @@ def test_settle_without_usage_keeps_the_old_payload(server):
     assert body["input_tokens"] is None and body["output_tokens"] is None
 
 
+RESERVED = {"obligations": {"reserved_usd": 0.25, "reservation_id": "rid-signed-token"}}
+
+
+@pytest.mark.parametrize(
+    "settle",
+    [
+        pytest.param(lambda: finish_llm_call(RESERVED, actual_usd=0.01), id="success"),
+        pytest.param(lambda: finish_llm_call(RESERVED, model="m", vendor="groq", input_tokens=3, output_tokens=0), id="estimate"),
+        pytest.param(lambda: finish_llm_call(RESERVED, release=True), id="release"),
+        pytest.param(lambda: settle_policy(RESERVED, release=True, target=(*CREDENTIALS, "support")), id="cancelled-or-shutdown"),
+    ],
+)
+def test_every_settle_sends_the_checks_reservation_id(server, settle):
+    # The server settles exactly the counters the check charged, even if a policy or the key's
+    # environment changed while the call ran. reserved_usd stays for older servers.
+    settle()
+    [body] = server.settles
+    assert body["reservation_id"] == "rid-signed-token"
+    assert body["reserved_usd"] == 0.25
+
+
+def test_a_check_from_an_older_server_settles_without_a_reservation_id(server):
+    finish_llm_call({"obligations": {"reserved_usd": 0.25}}, actual_usd=0.01)
+    [body] = server.settles
+    assert "reservation_id" not in body
+    assert body["reserved_usd"] == 0.25
+
+
 def test_enforce_sends_the_vendor_only_when_given(server):
     enforce_llm_call({"model": "llama-3.3-70b-versatile"}, vendor="groq")
     enforce_llm_call({"model": "gpt-4o-mini"})

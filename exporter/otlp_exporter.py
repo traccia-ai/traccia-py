@@ -7,6 +7,16 @@ from typing import Iterable, Optional, Any
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter as OTelOTLPSpanExporter
 from opentelemetry.sdk.trace.export import SpanExporter as OTelSpanExporter, SpanExportResult
 
+from traccia import runtime_config
+
+
+class _SdkOTLPSpanExporter(OTelOTLPSpanExporter):
+    """OTel's exporter, marking its sends as the SDK's own traffic on whatever thread runs it."""
+
+    def export(self, spans):  # type: ignore[override]
+        with runtime_config.sdk_traffic():
+            return super().export(spans)
+
 
 class OTLPExporter:
     """
@@ -38,7 +48,7 @@ class OTLPExporter:
             export_headers["Authorization"] = f"Bearer {api_key}"
         
         # Create OTel OTLP exporter
-        self._otel_exporter = OTelOTLPSpanExporter(
+        self._otel_exporter = _SdkOTLPSpanExporter(
             endpoint=endpoint,
             timeout=timeout,
             headers=export_headers if export_headers else None,

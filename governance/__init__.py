@@ -10,6 +10,7 @@ from traccia.governance.policy import (
     pending_tool_result,
 )
 from traccia.governance.pep import check_policy
+from traccia.governance.outbound_http import patch_outbound_http, patch_status as outbound_http_status
 from traccia.governance.schema import GOVERNANCE_PREFIX
 
 __all__ = [
@@ -23,4 +24,6 @@ __all__ = [
     "ApprovalPending",
     "pending_tool_result",
     "check_policy",
+    "patch_outbound_http",
+    "outbound_http_status",
 ]

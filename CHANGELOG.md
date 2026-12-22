@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- `init(check_outbound_http=True)` (or `TRACCIA_CHECK_OUTBOUND_HTTP=1`) checks every outbound HTTP request sent inside `@govern` against your policies before it is sent, so an Environment Boundary policy can stop an agent outside production from calling a production URL. Each redirect hop is checked (`requests`, and `httpx` sync and async). A deny raises `AgentBlockedError` and a held approval `ApprovalPending` before anything is sent. The SDK's own requests to Traccia (policy checks, settle, OTLP export, prompt and eval runtime) are not checked; your code's requests are, even to the Traccia host. An approval binds to the request's method, URL and body; a body sent as a stream cannot be verified, so its approval is never reused (send the body as `bytes` or `str` to retry an approved call). `patch_status()` (`traccia.governance.outbound_http_status`) shows which clients are checked. Off by default
+
 ### Fixed
 - `AsyncOpenAI().chat.completions.create()` and `OpenAI().responses.create()` are traced. Before, only the sync chat and async Responses clients got a span, so calls on the other two recorded no tokens or cost (#116).
 - With no API key, `init()` no longer sends spans or metrics to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header, so prompt and completion text left the machine, the export failed after several retries, and the run printed export errors. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key

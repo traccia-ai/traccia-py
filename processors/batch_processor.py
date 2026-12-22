@@ -9,6 +9,7 @@ import traceback
 from collections import deque
 from typing import Deque, Dict, List, Optional
 
+from traccia import runtime_config
 from traccia.processors.drop_policy import DEFAULT_DROP_POLICY, DropPolicy
 from traccia.processors.sampler import Sampler
 from traccia.tracer.provider import SpanProcessor
@@ -375,7 +376,8 @@ class BatchSpanProcessor(SpanProcessor):
                     return
             try:
                 # Export spans - exporter will handle conversion if needed
-                self.exporter.export(list(spans))
+                with runtime_config.sdk_traffic():  # never outbound-HTTP checked
+                    self.exporter.export(list(spans))
             except Exception:
                 # Export errors are swallowed; resilience over strictness.
                 traceback.print_exc()

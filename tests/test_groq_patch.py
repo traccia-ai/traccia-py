@@ -118,6 +118,7 @@ class PolicyServer:
         self.decision = {"effect": "allow", "would_have": False, "obligations": {"reserved_usd": RESERVED}}
         self.checks = []
         self._settles = []
+        self.issued_ids = []
         self.settle_requests = []
         # Set to an Event to hold each policy check until it is set (a check in flight).
         self.hold_check = None
@@ -133,6 +134,22 @@ class PolicyServer:
         flush_pending_settles()
         return self._settles
 
+    def _with_reservation_id(self, decision):
+        """Like the Dashboard: a check that reserves spend returns its own signed reservation id."""
+        obligations = dict(decision.get("obligations") or {})
+        if obligations.get("reserved_usd") is None or "reservation_id" in obligations:
+            return decision
+        self.issued_ids.append(f"rid-{len(self.issued_ids) + 1}")
+        obligations["reservation_id"] = self.issued_ids[-1]
+        return {**decision, "obligations": obligations}
+
+    def assert_settles_carry_reservation_ids(self):
+        """Every settle names the reservation id its check returned (success, release, estimate,
+        cancellation and shutdown settles alike), and none is settled twice."""
+        ids = [s.get("reservation_id") for s in self._settles]
+        assert all(i in self.issued_ids for i in ids), (ids, self.issued_ids)
+        assert len(ids) == len(set(ids)), ids
+
     def _post(self, url, **kwargs):
         body = kwargs.get("json")
         response = MagicMock(status_code=200)
@@ -143,7 +160,7 @@ class PolicyServer:
             if self.hold_check is not None:
                 self.hold_check.wait(timeout=10)
             self.checks.append(body)
-            response.json.return_value = self.decision
+            response.json.return_value = self._with_reservation_id(self.decision)
         else:
             self._settles.append(body)
             self.settle_requests.append((url, kwargs.get("headers") or {}))
@@ -236,6 +253,7 @@ def server():
             yield server
             # Settles still in the background go to this server, not the next test's.
             flush_pending_settles()
+            server.assert_settles_carry_reservation_ids()
 
 
 @pytest.fixture
