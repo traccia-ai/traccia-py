@@ -110,7 +110,11 @@ def _normalize_inline_rows(data: Sequence[Dict[str, Any]]) -> List[Dict[str, Any
         raw_id = raw.get("id")
         rows.append(
             {
-                "id": str(raw_id) if raw_id is not None else str(uuid.uuid4()),
+                "id": (
+                    str(raw_id)
+                    if raw_id is not None and raw_id != ""
+                    else str(uuid.uuid4())
+                ),
                 "input": inp,
                 "expected_output": expected,
                 "metadata": meta if isinstance(meta, dict) else None,
