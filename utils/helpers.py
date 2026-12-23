@@ -192,7 +192,7 @@ def current_span_and_context():
     from opentelemetry import context as otel_context
     from opentelemetry.trace import set_span_in_context
 
-    span, _, skipped = _effective()
+    span, resolved_ctx, skipped = _effective()
     if span is not None:
-        return span, set_span_in_context(span)
+        return span, set_span_in_context(span, resolved_ctx)
     return None, (otel_context.Context() if skipped else None)
