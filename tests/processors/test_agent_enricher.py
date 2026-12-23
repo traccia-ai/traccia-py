@@ -1,5 +1,7 @@
 """Tests for AgentEnrichmentProcessor identity precedence."""
 
+from __future__ import annotations
+
 import json
 import os
 from types import SimpleNamespace
