@@ -187,6 +187,10 @@ def _wrap_sync(create_fn):
                 from traccia.governance.pep import enforce_llm_call
 
                 decision = enforce_llm_call(kwargs, vendor="anthropic")
+                # A reshape may have swapped the model; report and price the one we called.
+                model = kwargs.get("model")
+                if isinstance(model, str) and model:
+                    span.set_attribute("llm.model", model)
                 resp = create_fn(self, *args, **kwargs)
                 _record_response(span, resp, model, t0, decision)
                 return resp
@@ -212,6 +216,10 @@ def _wrap_async(create_fn):
                 # On a worker thread, so a slow policy server delays no other task. A call
                 # cancelled during the check releases what the check reserves.
                 decision, target = await enforce_llm_call_off_loop(kwargs, vendor="anthropic")
+                # A reshape may have swapped the model; report and price the one we called.
+                model = kwargs.get("model")
+                if isinstance(model, str) and model:
+                    span.set_attribute("llm.model", model)
                 settle = _settle_in_background(target)
                 resp = await create_fn(self, *args, **kwargs)
                 _record_response(span, resp, model, t0, decision, settle)
