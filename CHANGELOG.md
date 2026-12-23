@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- OpenAI Responses calls that pass `input` as messages with `input_text` parts record the prompt text in `llm.prompt` and `llm.openai.input`, and so do earlier assistant replies sent back as `output_text` parts. Before, only parts of type `text` were read, which the Responses API does not use, so the prompt was missing from the span
+
 ## [0.1.38] - 2026-12-23
 
 ### Added
