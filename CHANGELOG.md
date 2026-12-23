@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traccia config init` writes the config file again. Before, it stopped with a `KeyError`
 - The eval CLI's failure summary names the results file when it is given as `--output=PATH`, and ignores an `--output` after `--`
 - `suppress_missing` accepts `GuardrailCategory` members as well as their names. Before, a member was ignored and the warning still showed
+- Guardrail detection reports Claude responses that Anthropic's safety classifiers stopped (`stop_reason: "refusal"`). Before, it looked only for `content_filter` and `content_filtered`, which the Messages API does not send, so these blocks were missing from the findings and the summary.
 
 ## [0.1.37] - 2026-12-18
 

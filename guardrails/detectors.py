@@ -136,8 +136,9 @@ def detect_explicit(
 # Google GenAI (direct): "SAFETY"
 _REFUSAL_FINISH_REASONS = frozenset({"content_filter", "content_filtered", "SAFETY"})
 
-# Anthropic stop_reason values that indicate content-policy blocking.
-_ANTHROPIC_BLOCK_STOP_REASONS = frozenset({"content_filtered", "content_filter"})
+# Anthropic stop_reason values that indicate content-policy blocking. The Messages API
+# sends "refusal" when its safety classifiers stop a response.
+_ANTHROPIC_BLOCK_STOP_REASONS = frozenset({"refusal", "content_filtered", "content_filter"})
 
 # Anthropic error message substrings that indicate a policy violation.
 _ANTHROPIC_POLICY_PHRASES = ("content policy", "violates anthropic's usage policy", "usage policy violation")
