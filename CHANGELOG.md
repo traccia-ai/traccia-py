@@ -6,8 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-23
+
 ### Added
 - `init(check_outbound_http=True)` (or `TRACCIA_CHECK_OUTBOUND_HTTP=1`) checks every outbound HTTP request sent inside `@govern` against your policies before it is sent, so an Environment Boundary policy can stop an agent outside production from calling a production URL. Each redirect hop is checked (`requests`, and `httpx` sync and async). A deny raises `AgentBlockedError` and a held approval `ApprovalPending` before anything is sent. The SDK's own requests to Traccia (policy checks, settle, OTLP export, prompt and eval runtime) are not checked; your code's requests are, even to the Traccia host. An approval binds to the request's method, URL and body; a body sent as a stream cannot be verified, so its approval is never reused (send the body as `bytes` or `str` to retry an approved call). `patch_status()` (`traccia.governance.outbound_http_status`) shows which clients are checked. Off by default
+
+### Changed
+- After a policy check, the SDK sends the check's `reservation_id` back when it settles the call, so Traccia adjusts the reservation that check made
+- Bundled prices are built from LiteLLM commit `2374210` (5,713 models)
 
 ### Fixed
 - `AsyncOpenAI().chat.completions.create()` and `OpenAI().responses.create()` are traced. Before, only the sync chat and async Responses clients got a span, so calls on the other two recorded no tokens or cost (#116).
@@ -15,6 +21,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The process no longer prints `shutdown can only be called once` at exit when metrics are enabled
 - The policy check sends an `input_tokens` estimate when `input=` is a list, the usual OpenAI Responses API form, counting messages, tool calls and tool results. Before, it sent none, so Spend Cap checked the call without its prompt size.
 - LangChain spans and metrics now use token counts from `AIMessage.usage_metadata` and streamed message chunks when result-wide usage is missing. This keeps provider-reported counts and costs accurate, including zero-token responses (#117).
+- The `gen_ai.client.operation.cost` metric recorded by the LangChain and CrewAI integrations uses the active price table, so it includes `pricing_override` like span costs do. Before, a model priced only by an override had no cost metric, and an overridden model was recorded at the old price
+- An `init()` without `prompt_api_base` (and no `TRACCIA_PROMPT_API_BASE`) clears the prompt-runtime override set by an earlier `init()` that did not start tracing, so `load_prompt()` derives the host from the new endpoint instead of sending the new API key to the old prompt host. `configure_prompts(prompt_api_base=None)` now clears the override too; leaving `prompt_api_base` out keeps it
+- `requests` calls no longer change the `headers` dict you pass in. Before, the SDK added its `traceparent` header to your dict, so a dict reused across calls carried an old trace's header
+- `traccia config init` writes the config file again. Before, it stopped with a `KeyError`
+- The eval CLI's failure summary names the results file when it is given as `--output=PATH`, and ignores an `--output` after `--`
+- `suppress_missing` accepts `GuardrailCategory` members as well as their names. Before, a member was ignored and the warning still showed
 
 ## [0.1.37] - 2026-12-18
 
@@ -33,11 +45,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Bundled prices are built from LiteLLM commit `e0e5fac` (5,647 models)
 
 ### Fixed
-- The `gen_ai.client.operation.cost` metric recorded by the LangChain and CrewAI integrations uses the active price table, so it includes `pricing_override` like span costs do. Before, a model priced only by an override had no cost metric, and an overridden model was recorded at the old price
 - Spans enriched for governance now get `governance.integrity_hash`. Before, formatting the string trace and span IDs raised an error and the hash was silently left out
 - A `max_spans_per_second` below 1 no longer drops every span.
 - `load_prompt()` no longer returns a prompt cached from another backend or workspace (TRC-290). The prompt cache is keyed by the prompt-runtime base URL and a fingerprint of the API key, never the key itself, so changing `prompt_api_base`, the traces endpoint, the API key, or the `TRACCIA_*` environment variables fetches from the new backend instead of serving the previous one's template, and a failed fetch never falls back to another backend's last good copy. A background refresh of a stale prompt fetches from the backend it was cached for. `stop_tracing()` clears the prompt cache and forgets the `prompt_api_base` override, so a later `init()` without one derives the base from its own endpoint
-- An `init()` without `prompt_api_base` (and no `TRACCIA_PROMPT_API_BASE`) clears the prompt-runtime override set by an earlier `init()` that did not start tracing, so `load_prompt()` derives the host from the new endpoint instead of sending the new API key to the old prompt host. `configure_prompts(prompt_api_base=None)` now clears the override too; leaving `prompt_api_base` out keeps it
 - OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`started_at`, `ended_at`) instead of when Traccia's callback ran, and agent and generation duration metrics use those times too (TRC-294). When the Agents SDK leaves out one of the two times, the span lasts as long as the time between its start and end callbacks, so a recorded start is never paired with a callback time. A span never starts before its parent or ends before it starts, and the run's root span ends no earlier than its last span. Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set. `Tracer.start_span()` takes `start_time_ns` and `Span.end()` takes `end_time_ns` for spans that record work timed elsewhere
 
 ## [0.1.36] - 2026-11-28
