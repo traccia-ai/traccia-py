@@ -996,3 +996,57 @@ class TestIntegrationCostHelpers:
         span.set_attribute.side_effect = lambda k, v: span.attributes.__setitem__(k, v)
         AgentEnrichmentProcessor().on_end(span)
         assert span.attributes["llm.cost.usd"] == pytest.approx(3.0)
+
+
+# ---------------------------------------------------------------------------
+# Thinking tokens: Gemini reports them apart from the output, others inside it
+# ---------------------------------------------------------------------------
+
+
+class TestThoughtTokens:
+    @staticmethod
+    def _span(vendor, model, completion):
+        span = MagicMock()
+        span.attributes = {
+            "agent.id": "agent-1",
+            "llm.vendor": vendor,
+            "llm.model": model,
+            "llm.usage.prompt_tokens": 1000,
+            "llm.usage.thought_tokens": 3000,
+        }
+        if completion is not None:
+            span.attributes["llm.usage.completion_tokens"] = completion
+        span.set_attribute.side_effect = lambda k, v: span.attributes.__setitem__(k, v)
+        return span
+
+    @staticmethod
+    def _processors():
+        from traccia.processors.agent_enricher import AgentEnrichmentProcessor
+        from traccia.processors.cost_processor import CostAnnotatingProcessor
+
+        table = {
+            "gemini-3-flash-preview": {"prompt": 1.0, "completion": 2.0},
+            "gpt-4o": {"prompt": 1.0, "completion": 2.0},
+        }
+        return CostAnnotatingProcessor(pricing_table=table), AgentEnrichmentProcessor(), table
+
+    @pytest.mark.parametrize(
+        "vendor,model,completion,cost",
+        [
+            ("google_gemini", "gemini-3-flash-preview", 1000, 9.0),
+            ("google_gemini", "gemini-3-flash-preview", 0, 7.0),
+            # A call cut off while thinking has no visible output.
+            ("google_gemini", "gemini-3-flash-preview", None, 7.0),
+            ("openai", "gpt-4o", 1000, 3.0),
+        ],
+    )
+    def test_priced_as_output_for_gemini_only(self, monkeypatch, vendor, model, completion, cost):
+        import traccia.cost_resolver as cr
+
+        cost_processor, enricher, table = self._processors()
+        monkeypatch.setattr(cr, "_resolver", cr.CostResolver(table, "override", "unknown"))
+        for processor in (cost_processor, enricher):
+            span = self._span(vendor, model, completion)
+            processor.on_end(span)
+            assert span.attributes["llm.cost.usd"] == pytest.approx(cost)
+            assert span.attributes.get("llm.usage.completion_tokens") == completion

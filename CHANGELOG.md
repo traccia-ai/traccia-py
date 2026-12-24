@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
+
 ## [0.1.38] - 2026-12-23
 
 ### Added
