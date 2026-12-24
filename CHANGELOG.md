@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `@observe(as_type="llm", skip_args=["messages"])` (or `["prompt"]`) no longer records the skipped argument as `llm.prompt`. Before, only the attribute named after the argument was left out
+
 ## [0.1.38] - 2026-12-23
 
 ### Added
