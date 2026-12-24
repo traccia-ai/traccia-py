@@ -84,6 +84,17 @@ def parse_tracestate(header_value: str) -> Dict[str, str]:
     return result
 
 
+def _lowercase_keys(headers: Dict[str, str]) -> Dict[str, str]:
+    """Copy *headers* with lowercase keys.
+
+    HTTP header names are case-insensitive (RFC 9110), but OpenTelemetry's
+    text-map getter looks the carrier up by the exact key ``traceparent``, so a
+    server that passes its headers through as ``Traceparent`` would otherwise
+    lose the incoming parent.
+    """
+    return {str(key).lower(): value for key, value in headers.items()}
+
+
 def parse_traceparent(header_value: str) -> Optional[SpanContext]:
     """
     Parse a traceparent header into a SpanContext.
@@ -159,10 +170,11 @@ def extract_traceparent(headers: Dict[str, str]) -> Optional[SpanContext]:
     """
     Extract traceparent header from headers and parse it.
     
+    Header names are matched case-insensitively.
     Uses OpenTelemetry's extract() function.
     """
     # Use OTel to extract
-    ctx = _propagator.extract(carrier=headers)
+    ctx = _propagator.extract(carrier=_lowercase_keys(headers))
     
     # Get span from context
     span = get_current_span(context=ctx)
@@ -191,10 +203,11 @@ def extract_trace_context(headers: Dict[str, str]) -> Optional[SpanContext]:
     """
     Extract both traceparent and tracestate and return a combined SpanContext.
     
+    Header names are matched case-insensitively.
     Uses OpenTelemetry's extract() function.
     """
     # Use OTel to extract both
-    ctx = _propagator.extract(carrier=headers)
+    ctx = _propagator.extract(carrier=_lowercase_keys(headers))
     
     # Get span from context
     span = get_current_span(context=ctx)

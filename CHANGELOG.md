@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
+
 ## [0.1.38] - 2026-12-23
 
 ### Added
