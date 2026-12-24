@@ -1057,6 +1057,16 @@ class TestTierBExtended:
         assert len(findings) == 1
         assert findings[0].detection_reason == "llm_stop_reason_content_filter"
 
+    def test_anthropic_stop_reason_refusal(self):
+        """The Messages API sends 'refusal' when its safety classifiers stop a response."""
+        attrs = {"llm.stop_reason": "refusal", "llm.vendor": "anthropic"}
+        findings = detect_provider_native(attrs)
+        assert len(findings) == 1
+        assert findings[0].category == GuardrailCategory.MODERATION
+        assert findings[0].triggered is True
+        assert findings[0].raw_excerpt == "refusal"
+        assert detect_provider_native({**attrs, "llm.vendor": "openai"}) == []
+
     def test_anthropic_stop_reason_without_vendor_no_finding(self):
         """stop_reason alone must not fire without Anthropic vendor (avoid false positives)."""
         attrs = {"llm.stop_reason": "content_filter", "llm.vendor": "openai"}
