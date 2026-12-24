@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- OpenAI and Groq chat spans record messages passed as SDK objects, such as `resp.choices[0].message` appended to the history in a tool-calling loop. Before, `llm.prompt` and the recorded messages left those turns out, and an OpenAI call whose dict messages had no content (or that had none) raised `AttributeError` before the request was sent
+- OpenAI chat calls given `messages` as a generator send those messages. Before, tracing read the generator first and the request went out with an empty list
+
 ## [0.1.38] - 2026-12-23
 
 ### Added

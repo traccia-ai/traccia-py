@@ -368,6 +368,18 @@ def test_completion_is_traced_checked_and_settled_with_its_cost(client, tracer, 
     assert settle_fields(settle) == priced()
 
 
+def test_sdk_message_in_the_history_is_recorded(client, api, tracer):
+    reply = create(client).choices[0].message
+
+    client.chat.completions.create(model=MODEL, messages=[*MESSAGES, reply, {"role": "user", "content": "Sure?"}])
+
+    history = [*MESSAGES, {"role": "assistant", "content": "Paris."}, {"role": "user", "content": "Sure?"}]
+    assert api.requests[-1]["messages"] == history
+    a = tracer.spans[-1].attributes
+    assert json.loads(a["llm.groq.messages"]) == history
+    assert a["llm.prompt"] == "system: Be brief.\nuser: Capital of France?\nassistant: Paris.\nuser: Sure?"
+
+
 def test_unpriced_model_sends_tokens_for_the_server_to_price(client, server, governed, monkeypatch):
     monkeypatch.setattr(groq_mod, "_compute_cost", lambda *a: None)
     create(client)

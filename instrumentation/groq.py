@@ -129,12 +129,11 @@ def _slim_messages(kwargs: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
         return None
     slim = []
     for message in list(messages)[:50]:
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
+        # A dict, or the SDK's own message appended from response.choices[0].message.
+        content = _safe_get(message, "content")
         if content is not None and not isinstance(content, str):
             content = str(content)
-        slim.append({"role": message.get("role"), "content": content})
+        slim.append({"role": _safe_get(message, "role"), "content": content})
     return slim or None
 
 
