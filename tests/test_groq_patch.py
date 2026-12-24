@@ -789,7 +789,6 @@ def test_exit_hook_settles_open_calls_before_flushing_spans(monkeypatch):
 
     order, hooks = [], []
     monkeypatch.setattr(auto.atexit, "register", hooks.append)
-    monkeypatch.setattr(auto, "_registered_shutdown", False)
     monkeypatch.setattr(auto, "_started", True)
     monkeypatch.setattr(auto, "_flush_and_shutdown_metrics", lambda timeout: None)
     monkeypatch.setattr(pep, "settle_open_calls", lambda timeout=10.0: order.append("settle"))

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import inspect
 import logging
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Any
+from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from traccia.exporter import ConsoleExporter, FileExporter, OTLPExporter
@@ -36,12 +37,23 @@ from traccia.metrics import StandardMetrics, MetricsRecorder
 from traccia.metrics.recorder import set_global_recorder
 
 _started = False
-_registered_shutdown = False
+_exit_cleanup: Optional[Any] = None  # the exit hook _register_shutdown() registered last
 _metrics_shutdown = False
 _active_processor: Optional[BatchSpanProcessor] = None
 _init_method: Optional[str] = None  # Track how SDK was initialized: "init" or "start_tracing"
 _auto_trace_context: Optional[Any] = None  # Context for auto-started trace
 _auto_trace_name: str = "root"  # Default name for auto-started trace
+# Processors start_tracing() registered, as (provider, processor); stop_tracing() removes them
+# so a later start_tracing() does not run them a second time (TRC-298).
+_init_processors: List[Tuple[TracerProvider, Any]] = []
+# Export processors start_tracing() put straight on the OTel provider (OTLP). Only these, not the
+# caller's own processors, are shut down by stop_tracing().
+_init_export_processors: List[Any] = []
+# The provider's resource before the first start_tracing(), as (provider, OTel attributes, resource
+# dict). Each start builds on it, so a setting a later run omits does not carry over.
+_resource_before_init: Optional[Tuple[TracerProvider, dict, dict]] = None
+# traccia.toml / environment exporter names -> start_tracing() parameter names
+_EXPORTER_ALIASES = {"enable_console": "enable_console_exporter", "enable_file": "enable_file_exporter"}
 
 
 def _configure_governance(config: dict, config_file: Optional[str]) -> None:
@@ -128,22 +140,43 @@ def init(
     if kwargs.get("load_env", True) is not False:
         sdk_config.load_dotenv()
 
-    # Load config file if exists (lowest priority)
-    merged_config = {}
-    if config_file or sdk_config.find_config_file():
-        file_config = sdk_config.load_config_with_priority(config_file=config_file)
-        merged_config.update(file_config)
-    
-    # Override with explicit parameters (highest priority)
+    # Explicit arguments, with the config file's short exporter names mapped to start_tracing()'s.
+    # The full name wins when both are passed.
+    explicit = {key: value for key, value in kwargs.items() if value is not None}
     if api_key is not None:
-        merged_config['api_key'] = api_key
-    for key, value in kwargs.items():
-        if value is not None:
-            merged_config[key] = value
-    
+        explicit['api_key'] = api_key
+    # Named parameters are explicit too, so an invalid file or environment value for them is skipped.
+    if auto_start_trace is not None:
+        explicit['auto_start_trace'] = auto_start_trace
+    if auto_trace_name is not None:
+        explicit['auto_trace_name'] = auto_trace_name
+    for short_key, full_key in _EXPORTER_ALIASES.items():
+        if short_key in explicit:
+            value = explicit.pop(short_key)
+            explicit.setdefault(full_key, value)
+    # project is an alias of project_id; an explicit one must beat TRACCIA_PROJECT_ID, and
+    # project_id wins when both are passed.
+    if "project" in explicit:
+        explicit.setdefault("project_id", explicit.pop("project"))
+
+    # Explicit > environment > config file > start_tracing() default (TRC-296). Only values
+    # the environment or file set are taken, so a False or 0 there counts and an unset one
+    # does not overwrite an explicit argument.
+    explicit_short_names = dict(explicit)
+    for short_key, full_key in _EXPORTER_ALIASES.items():
+        if full_key in explicit_short_names:
+            explicit_short_names[short_key] = explicit_short_names.pop(full_key)
+    if explicit.get("exporter") is not None:
+        # A custom exporter replaces OTLP, so a use_otlp=false anywhere leaves it as the exporter.
+        explicit_short_names["use_otlp"] = True
+    merged_config = sdk_config.load_set_config(config_file=config_file, overrides=explicit_short_names)
+    for short_key, full_key in _EXPORTER_ALIASES.items():
+        if short_key in merged_config:
+            merged_config[full_key] = merged_config.pop(short_key)
+    merged_config.update(explicit)
+
     # Handle auto_start_trace and auto_trace_name - these are init() specific, not start_tracing().
-    # A value passed to init() wins; the config file (with its defaults) only fills in when it is not set.
-    # Without a config file, the environment (TRACCIA_AUTO_START_TRACE) still applies.
+    # A value passed to init() wins, then the environment, then the config file.
     config_auto_start = merged_config.pop('auto_start_trace', None)
     if config_auto_start is None:
         config_auto_start = sdk_config.get_env_value('auto_start_trace') or False
@@ -155,17 +188,7 @@ def init(
     # Store auto-trace config before calling start_tracing
     config_trace_name = merged_config.pop('auto_trace_name', None) or sdk_config.get_env_value('auto_trace_name') or "root"
     _auto_trace_name = auto_trace_name if auto_trace_name is not None else config_trace_name
-    
-    # Map config file keys to start_tracing() parameter names
-    # Config file uses shorter names, start_tracing() uses full names
-    key_mapping = {
-        'enable_console': 'enable_console_exporter',
-        'enable_file': 'enable_file_exporter',
-    }
-    for old_key, new_key in key_mapping.items():
-        if old_key in merged_config:
-            merged_config[new_key] = merged_config.pop(old_key)
-    
+
     # Extract rate limiting config to pass separately to start_tracing
     rate_limit_config = {
         'max_spans_per_second': merged_config.pop('max_spans_per_second', None),
@@ -369,11 +392,42 @@ class trace:
         return False  # Don't suppress exceptions
 
 
+def _release_exit_callback(otel_provider: Any) -> None:
+    """Drop the exit callback the OTel SDK registers for each provider, once it is retired.
+
+    The callback holds the provider, so without this every restart keeps one more provider
+    alive, and shuts it down at exit. Not shutting the provider down instead: the caller's
+    processors on it now run on the live provider too.
+    """
+    # shortcut: _atexit_handler is OTel SDK internals (set since shutdown_on_exit was added);
+    # if a release renames it, retired providers leak again until this follows it.
+    handler = getattr(otel_provider, "_atexit_handler", None)
+    if handler is not None:
+        atexit.unregister(handler)
+        otel_provider._atexit_handler = None
+
+
+def _undo_failed_start(start):
+    """A start_tracing() that raises shuts down what it started, such as a batch worker thread."""
+
+    @functools.wraps(start)
+    def wrapper(*args, **kwargs):
+        try:
+            return start(*args, **kwargs)
+        except BaseException:
+            if not _started:
+                _abort_start()
+            raise
+
+    return wrapper
+
+
+@_undo_failed_start
 def start_tracing(
     *,
     api_key: Optional[str] = None,
     endpoint: Optional[str] = None,
-    sample_rate: float = 1.0,
+    sample_rate: Optional[float] = None,  # Not set: TRACCIA_SAMPLE_RATE, else 1.0
     max_queue_size: int = 5000,
     max_export_batch_size: int = 512,
     schedule_delay_millis: int = 5000,
@@ -403,7 +457,7 @@ def start_tracing(
     agent_id: Optional[str] = None,
     agent_name: Optional[str] = None,
     env: Optional[str] = None,
-    debug: bool = False,
+    debug: Optional[bool] = None,  # Not set: TRACCIA_DEBUG / AGENT_DASHBOARD_DEBUG, else False
     attr_truncation_limit: Optional[int] = None,
     service_name: Optional[str] = None,
     max_spans_per_second: Optional[float] = None,  # Rate limiting
@@ -439,12 +493,19 @@ def start_tracing(
             )
         return _get_provider()
 
+    # Left behind only by a start_tracing() that raised partway through.
+    _remove_init_processors()
+
     if load_env:
         sdk_config.load_dotenv()
     
     # Flat dict — nested load_config_from_env() would hide api_key/endpoint
     # under tracing.* and OTLP would export with no Authorization header.
-    env_cfg = sdk_config.load_config_from_env(flat=True)
+    # Only api_key, endpoint and sample_rate are read here; init() already resolved the rest, so
+    # an overridden variable must not be parsed again. An explicit sample rate wins, so its
+    # variable is not read either (a bad value there must not stop startup).
+    env_needed = {"api_key", "endpoint"} | ({"sample_rate"} if sample_rate is None else set())
+    env_cfg = sdk_config.load_config_from_env(flat=True, skip=set(sdk_config.ENV_VAR_MAPPING) - env_needed)
 
     # Apply any explicit overrides
     if api_key:
@@ -462,10 +523,9 @@ def start_tracing(
     endpoint = env_cfg.get("endpoint") or endpoint
     # Policy, prompts and evals use this key/endpoint pair when it has a key.
     client_config.set_client_config(key, endpoint or DEFAULT_OTLP_TRACE_ENDPOINT)
-    try:
-        sample_rate = float(env_cfg.get("sample_rate", sample_rate))
-    except Exception:
-        sample_rate = sample_rate
+    if sample_rate is None:
+        # An explicit rate, 0 included, wins over TRACCIA_SAMPLE_RATE (TRC-296).
+        sample_rate = env_cfg.get("sample_rate", 1.0)
 
     # Prompt runtime cache — configurable via init(prompt_cache_ttl_s=...) or TRACCIA_PROMPT_CACHE_TTL_S
     _prompt_ttl = prompt_cache_ttl_s
@@ -490,7 +550,7 @@ def start_tracing(
         pass
 
     # Validate exporter configuration when OTLP is disabled
-    if not use_otlp and not (enable_console_exporter or enable_file_exporter):
+    if not use_otlp and not exporter and not (enable_console_exporter or enable_file_exporter):
         from traccia.errors import ConfigError
         raise ConfigError(
             "When use_otlp is false, you must enable either console or file exporter.",
@@ -569,29 +629,35 @@ def start_tracing(
     if runtime_config.get_debug():
         resource_attrs["trace.debug"] = True
     
+    global _resource_before_init
+    if _resource_before_init is None or _resource_before_init[0] is not provider:
+        _resource_before_init = (
+            provider, dict(provider._otel_provider.resource.attributes or {}), dict(provider.resource)
+        )
+    _, base_otel_attrs, base_resource = _resource_before_init
+
     # Update provider resource dict for exporter compatibility
+    provider.resource.clear()
+    provider.resource.update(base_resource)
     if resource_attrs:
         provider.resource.update(resource_attrs)
     
-    # For OTLP, we need to recreate the provider with updated resource
-    # since OTel Resource is immutable
-    if resource_attrs and use_otlp:
-        from opentelemetry.sdk.resources import Resource as OTelResource
-        from opentelemetry.sdk.trace import TracerProvider as OTelTracerProvider
-        # Merge with existing resource attributes
-        existing_resource = provider._otel_provider.resource
-        existing_attrs = dict(existing_resource.attributes) if existing_resource.attributes else {}
-        existing_attrs.update(resource_attrs)
-        # Create new resource with merged attributes
-        new_resource = OTelResource.create(existing_attrs)
-        # Recreate OTel provider with updated resource, keeping its sampler
-        provider._otel_provider = OTelTracerProvider(
-            resource=new_resource,
-            sampler=provider._otel_provider.sampler,
-        )
-        # Re-add any existing export processors to the new provider
-        for proc in provider._export_processors:
-            provider._otel_provider.add_span_processor(proc)
+    # OTel's Resource is immutable, so every start builds a fresh OTel provider with this run's
+    # resource, whatever the export backend: processors the caller registered see the current
+    # settings, and the previous run's (shut down) export processors are left behind.
+    from opentelemetry.sdk.resources import Resource as OTelResource
+    from opentelemetry.sdk.trace import TracerProvider as OTelTracerProvider
+    existing_attrs = dict(base_otel_attrs)
+    existing_attrs.update(resource_attrs)
+    retired = provider._otel_provider
+    provider._otel_provider = OTelTracerProvider(
+        resource=OTelResource.create(existing_attrs),
+        sampler=retired.sampler,
+    )
+    # Carry over the export processors the caller registered.
+    for proc in provider._export_processors:
+        provider._otel_provider.add_span_processor(proc)
+    _release_exit_callback(retired)
 
     # Use OTLP exporter by default for network export
     if exporter:
@@ -631,7 +697,7 @@ def start_tracing(
 
     # Ordering matters: enrich spans before batching/export.
     if enable_token_counting:
-        provider.add_span_processor(TokenCountingProcessor())
+        _add_init_processor(provider, TokenCountingProcessor())
     cost_processor = None
     if enable_costs:
         pricing_table, pricing_source, pricing_generated_at = pricing_config.load_pricing_with_source(pricing_override)
@@ -641,7 +707,7 @@ def start_tracing(
             pricing_generated_at=pricing_generated_at,
             pricing_source_ref=pricing_config.active_source_ref(),
         )
-        provider.add_span_processor(cost_processor)
+        _add_init_processor(provider, cost_processor)
         # Initialise the process-level resolver so other paths (e.g. the OpenAI
         # Agents integration metric recorder) use the same pricing table.
         try:
@@ -650,7 +716,8 @@ def start_tracing(
         except Exception:
             pass
     # Agent enrichment: use init-time identity as default so span-level overrides win over resource/defaults.
-    provider.add_span_processor(
+    _add_init_processor(
+        provider,
         AgentEnrichmentProcessor(
             agent_config_path=os.getenv("AGENT_DASHBOARD_AGENT_CONFIG"),
             default_agent_id=runtime_config.get_agent_id(),
@@ -665,13 +732,14 @@ def start_tracing(
     if _gr_heur is None:
         _gv = sdk_config.get_env_value("guardrail_heuristics")
         if _gv is not None:
-            _gr_heur = _gv.lower() in ("true", "1", "yes")
+            _gr_heur = sdk_config.env_bool(_gv)
     if _gr_heur is None:
         _gr_heur = True
     try:
         from traccia.processors.guardrail_detector import GuardrailDetectorProcessor
 
-        provider.add_span_processor(
+        _add_init_processor(
+            provider,
             GuardrailDetectorProcessor(heuristics_enabled=_gr_heur)
         )
     except Exception as _gr_exc:
@@ -699,7 +767,8 @@ def start_tracing(
     try:
         from traccia.processors.governance_enrichment import GovernanceEnrichmentProcessor
 
-        provider.add_span_processor(
+        _add_init_processor(
+            provider,
             GovernanceEnrichmentProcessor(eu_risk_tier=_eu_tier, hipaa_enabled=_hipaa_enabled)
         )
     except Exception as _gov_exc:
@@ -714,14 +783,14 @@ def start_tracing(
     if _redact_pii is None:
         _redact_env = sdk_config.get_env_value("redact_pii") or sdk_config.get_env_value("TRACCIA_REDACT_PII")
         if _redact_env is not None:
-            _redact_pii = str(_redact_env).strip().lower() in ("1", "true", "yes", "on")
+            _redact_pii = sdk_config.env_bool(_redact_env)
     if _hipaa_enabled and _redact_pii is None:
         _redact_pii = True  # recommend on for HIPAA; still not a hard block when False
     if _redact_pii:
         try:
             from traccia.processors.redaction_processor import RedactionSpanProcessor
 
-            provider.add_span_processor(RedactionSpanProcessor())
+            _add_init_processor(provider, RedactionSpanProcessor())
         except Exception as _red_exc:
             import logging
 
@@ -732,7 +801,7 @@ def start_tracing(
 
     # Log after enrichment and redaction so span logs never contain unredacted values.
     if enable_span_logging:
-        provider.add_span_processor(LoggingSpanProcessor())
+        _add_init_processor(provider, LoggingSpanProcessor())
 
     # For OTLP exporter, use OTel's BatchSpanProcessor directly
     # For non-OTLP exporters (console/file), use our custom BatchSpanProcessor
@@ -765,8 +834,10 @@ def start_tracing(
                 max_block_ms=max_block_ms,
             )
             provider._otel_provider.add_span_processor(rate_limited_processor)
+            _init_export_processors.append(rate_limited_processor)
         else:
             provider._otel_provider.add_span_processor(otel_processor)
+            _init_export_processors.append(otel_processor)
         _active_processor = None  # OTel handles this
     else:
         # Use our custom BatchSpanProcessor for non-OTLP exporters
@@ -786,14 +857,15 @@ def start_tracing(
                 max_spans_per_second=max_spans_per_second,
                 max_block_ms=max_block_ms,
             )
-            provider.add_span_processor(rate_limited_processor)
+            _add_init_processor(provider, rate_limited_processor)
             _active_processor = rate_limited_processor
         else:
-            provider.add_span_processor(processor)
+            _add_init_processor(provider, processor)
             _active_processor = processor
 
-    if _active_processor:
-        _register_shutdown(provider, _active_processor)
+    # Also on the OTLP path (no processor of ours): the hook settles calls still in flight and
+    # then shuts the provider down, which flushes OTel's batch processor.
+    _register_shutdown(provider, _active_processor)
     _start_pricing_refresh(cost_processor, pricing_override, pricing_refresh_seconds)
 
     # Initialize metrics if enabled
@@ -921,7 +993,13 @@ def stop_tracing(flush_timeout: Optional[float] = None) -> None:
             _active_processor.shutdown(timeout=flush_timeout)
         else:
             _active_processor.shutdown()
-    provider.shutdown()
+    # Flush everything, then shut down only what start_tracing() added. A processor the caller
+    # registered keeps running, so it still exports after a later start_tracing().
+    try:
+        provider.force_flush(timeout=flush_timeout or None)
+    except Exception:
+        pass
+    _shutdown_init_processors(skip=_active_processor)
     _flush_and_shutdown_metrics(flush_timeout)
     client_config.clear_client_config()
     try:
@@ -935,10 +1013,45 @@ def stop_tracing(flush_timeout: Optional[float] = None) -> None:
     _metrics_shutdown = True  # ensure flag set even if _flush_and_shutdown_metrics skipped
 
 
+def _add_init_processor(provider: TracerProvider, processor: Any) -> None:
+    provider.add_span_processor(processor)
+    _init_processors.append((provider, processor))
+
+
+def _remove_init_processors() -> None:
+    while _init_processors:
+        provider, processor = _init_processors.pop()
+        provider.remove_span_processor(processor)
+
+
+def _shutdown_init_processors(skip: Any = None) -> None:
+    """Shut down and remove the processors start_tracing() added (``skip`` is already shut down)."""
+    owned = [processor for _provider, processor in _init_processors] + _init_export_processors
+    _init_export_processors.clear()
+    _remove_init_processors()
+    for processor in owned:
+        if processor is skip:
+            continue
+        try:
+            processor.shutdown()
+        except Exception:
+            pass
+
+
+def _abort_start() -> None:
+    global _active_processor
+    _stop_pricing_refresh()
+    _shutdown_init_processors()
+    _active_processor = None
+
+
 def _register_shutdown(provider: TracerProvider, processor: Optional[BatchSpanProcessor]) -> None:
-    global _registered_shutdown
-    if _registered_shutdown:
-        return
+    # Registered again on every start: exit hooks run last-registered first, and each start
+    # builds an OTel provider whose own exit hook shuts its export down. This hook must run
+    # before it, so calls still in flight end their spans while the export still takes them.
+    global _exit_cleanup
+    if _exit_cleanup is not None:
+        atexit.unregister(_exit_cleanup)
 
     def _cleanup():
         # As stop_tracing() does: LLM calls still in flight end their spans before the flush.
@@ -964,7 +1077,7 @@ def _register_shutdown(provider: TracerProvider, processor: Optional[BatchSpanPr
                 _flush_and_shutdown_metrics(5.0)
 
     atexit.register(_cleanup)
-    _registered_shutdown = True
+    _exit_cleanup = _cleanup
 
 
 def _resolve_service_name(service_name: Optional[str]) -> str:
@@ -1024,11 +1137,14 @@ def _resolve_agent_config_path() -> Optional[str]:
     return None
 
 
-def _resolve_debug(cli_value: bool) -> bool:
-    raw = os.getenv("AGENT_DASHBOARD_DEBUG")
-    if raw is None:
+def _resolve_debug(cli_value: Optional[bool]) -> bool:
+    """Explicit > TRACCIA_DEBUG > AGENT_DASHBOARD_DEBUG (legacy) > False."""
+    if cli_value is not None:
         return bool(cli_value)
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+    raw = sdk_config.get_env_value("debug")
+    if raw is None:
+        return False
+    return sdk_config.env_bool(raw)
 
 
 def _resolve_tenant_id(cli_value: Optional[str]) -> str:

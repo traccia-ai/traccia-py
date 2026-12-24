@@ -1,5 +1,7 @@
 """Tests for PII redaction helpers."""
 
+import pytest
+
 from traccia.processors.redaction_processor import (
     RedactionSpanProcessor,
     apply_redaction_to_span,
@@ -27,6 +29,40 @@ def test_redact_string_email_phone_ssn():
     assert "[REDACTED_PHONE]" in out
     assert "[REDACTED_SSN]" in out
     assert "alice@corp.com" not in out
+
+
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "(415) 555-2671",
+        "(415)555-2671",
+        "415 555 2671",
+        "415-555-2671",
+        "415.555.2671",
+        "4155552671",
+        "+1 (415) 555-2671",
+        "+1 415-555-2671",
+        "+14155552671",
+        "1-415-555-2671",
+    ],
+)
+def test_redact_string_masks_whole_us_phone(phone):
+    assert redact_string(f"Call {phone}, please.") == "Call [REDACTED_PHONE], please."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "14155552671",
+        "4155552671123",
+        "a4155552671",
+        "4111 1111 1111 1111",
+        "2026-12-22 14:15:55",
+        "415 555\n2671",
+    ],
+)
+def test_redact_string_leaves_other_numbers(text):
+    assert redact_string(text) == text
 
 
 def test_redact_string_phi_heuristics():
