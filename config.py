@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Literal
+from typing import Any, Collection, Dict, Optional, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator, HttpUrl
 
 from traccia.errors import ConfigError, ValidationError
+
+logger = logging.getLogger(__name__)
 
 
 # Environment variable mapping
@@ -37,6 +40,7 @@ ENV_VAR_MAPPING = {
     "openai_agents": ["TRACCIA_OPENAI_AGENTS"],
     "crewai": ["TRACCIA_CREWAI"],
     "guardrail_heuristics": ["TRACCIA_GUARDRAIL_HEURISTICS"],
+    "redact_pii": ["TRACCIA_REDACT_PII"],
     
     # Rate limiting & Batching
     "max_spans_per_second": ["TRACCIA_MAX_SPANS_PER_SECOND"],
@@ -49,14 +53,14 @@ ENV_VAR_MAPPING = {
     "session_id": ["TRACCIA_SESSION_ID"],
     "user_id": ["TRACCIA_USER_ID"],
     "tenant_id": ["TRACCIA_TENANT_ID"],
-    "project_id": ["TRACCIA_PROJECT_ID"],
+    "project_id": ["TRACCIA_PROJECT_ID", "TRACCIA_PROJECT"],  # TRACCIA_PROJECT: legacy alias
     "agent_id": ["TRACCIA_AGENT_ID", "AGENT_DASHBOARD_AGENT_ID"],
     "agent_name": ["TRACCIA_AGENT_NAME"],
     "env": ["TRACCIA_ENV"],
     "project": ["TRACCIA_PROJECT"],  # alias for project_id
     
     # Logging
-    "debug": ["TRACCIA_DEBUG"],
+    "debug": ["TRACCIA_DEBUG", "AGENT_DASHBOARD_DEBUG"],
     "enable_span_logging": ["TRACCIA_ENABLE_SPAN_LOGGING"],
     
     # Metrics
@@ -201,6 +205,10 @@ class InstrumentationConfig(BaseModel):
         default=True,
         description="Enable Tier C heuristic guardrail detection (tool error keyword matching)"
     )
+    redact_pii: Optional[bool] = Field(
+        default=None,
+        description="Mask email/phone/SSN on sensitive span attributes before export (not set: off, on with HIPAA)"
+    )
 
 
 class RateLimitConfig(BaseModel):
@@ -208,8 +216,8 @@ class RateLimitConfig(BaseModel):
     
     max_spans_per_second: Optional[float] = Field(
         default=None,
-        gt=0,
-        description="Maximum spans per second (None = unlimited)"
+        ge=0,
+        description="Maximum spans per second (None or 0 = unlimited)"
     )
     max_queue_size: int = Field(
         default=5000,
@@ -326,6 +334,8 @@ class TracciaConfig(BaseModel):
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     advanced: AdvancedConfig = Field(default_factory=AdvancedConfig)
+    # [governance] is read by traccia.governance.config; listed here so it is not reported as unknown.
+    governance: Dict[str, Any] = Field(default_factory=dict)
     
     @model_validator(mode='after')
     def validate_complete_config(self) -> 'TracciaConfig':
@@ -370,6 +380,7 @@ class TracciaConfig(BaseModel):
             "openai_agents": self.instrumentation.openai_agents,
             "crewai": self.instrumentation.crewai,
             "guardrail_heuristics": self.instrumentation.guardrail_heuristics,
+            "redact_pii": self.instrumentation.redact_pii,
             # Rate limiting & Batching
             "max_spans_per_second": self.rate_limiting.max_spans_per_second,
             "max_queue_size": self.rate_limiting.max_queue_size,
@@ -478,6 +489,15 @@ def load_toml_config(path: str) -> Dict[str, Any]:
         raise ConfigError(f"Failed to load config file: {e}")
 
 
+# Strings read as true, as pydantic reads a traccia.toml boolean (and the Node SDK reads both).
+_TRUE_STRINGS = frozenset({"1", "on", "t", "true", "y", "yes"})
+
+
+def env_bool(value: str) -> bool:
+    """An environment boolean: true for the strings a traccia.toml boolean accepts, else false."""
+    return value.strip().lower() in _TRUE_STRINGS
+
+
 def get_env_value(config_key: str) -> Optional[str]:
     """
     Get environment variable value for a config key.
@@ -492,16 +512,21 @@ def get_env_value(config_key: str) -> Optional[str]:
     return None
 
 
-def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
+def load_config_from_env(flat: bool = False, skip: Collection[str] = ()) -> Dict[str, Any]:
     """
     Load configuration from environment variables.
     
     Args:
         flat: If True, return flat dictionary for backward compatibility
+        skip: Options set explicitly; their variables are not read, so a bad value there
+            cannot stop startup.
     
     Returns:
         Dictionary of config values from environment (nested structure by default)
     """
+    def _env(key: str) -> Optional[str]:
+        return None if key in skip else get_env_value(key)
+
     env_config = {
         "tracing": {},
         "exporters": {},
@@ -515,11 +540,11 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
     
     # Tracing section
     for key in ["api_key", "endpoint", "sample_rate", "auto_start_trace", "auto_trace_name", "use_otlp", "service_name"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
             # Convert string to appropriate type
             if key in ["auto_start_trace", "use_otlp"]:
-                env_config["tracing"][key] = value.lower() in ("true", "1", "yes")
+                env_config["tracing"][key] = env_bool(value)
             elif key == "sample_rate":
                 try:
                     env_config["tracing"][key] = float(value)
@@ -530,10 +555,10 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
     
     # Exporters section
     for key in ["enable_console", "enable_file", "file_exporter_path", "reset_trace_file"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
             if key in ["enable_console", "enable_file", "reset_trace_file"]:
-                env_config["exporters"][key] = value.lower() in ("true", "1", "yes")
+                env_config["exporters"][key] = env_bool(value)
             else:
                 env_config["exporters"][key] = value
     
@@ -546,13 +571,14 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
         "openai_agents",
         "crewai",
         "guardrail_heuristics",
+        "redact_pii",
     ]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
-            env_config["instrumentation"][key] = value.lower() in ("true", "1", "yes")
+            env_config["instrumentation"][key] = env_bool(value)
     
     for key in ["max_tool_spans", "max_span_depth"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
             try:
                 env_config["instrumentation"][key] = int(value)
@@ -561,7 +587,7 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
     
     # Rate limiting section
     for key in ["max_spans_per_second"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
             try:
                 env_config["rate_limiting"][key] = float(value) if value else None
@@ -569,7 +595,7 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
                 raise ConfigError(f"Invalid {key} value: {value}. Must be a number.")
     
     for key in ["max_queue_size", "max_block_ms", "max_export_batch_size", "schedule_delay_millis"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
             try:
                 env_config["rate_limiting"][key] = int(value)
@@ -578,15 +604,15 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
     
     # Metrics section
     for key in ["enable_metrics"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
-            env_config["metrics"][key] = value.lower() in ("true", "1", "yes")
+            env_config["metrics"][key] = env_bool(value)
     
-    value = get_env_value("metrics_endpoint")
+    value = _env("metrics_endpoint")
     if value is not None:
         env_config["metrics"]["metrics_endpoint"] = value
     
-    value = get_env_value("metrics_sample_rate")
+    value = _env("metrics_sample_rate")
     if value is not None:
         try:
             env_config["metrics"]["metrics_sample_rate"] = float(value)
@@ -595,18 +621,18 @@ def load_config_from_env(flat: bool = False) -> Dict[str, Any]:
     
     # Runtime section
     for key in ["session_id", "user_id", "tenant_id", "project_id", "agent_id", "agent_name", "env"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
             env_config["runtime"][key] = value
     
     # Logging section
     for key in ["debug", "enable_span_logging"]:
-        value = get_env_value(key)
+        value = _env(key)
         if value is not None:
-            env_config["logging"][key] = value.lower() in ("true", "1", "yes")
+            env_config["logging"][key] = env_bool(value)
     
     # Advanced section
-    value = get_env_value("attr_truncation_limit")
+    value = _env("attr_truncation_limit")
     if value is not None:
         try:
             env_config["advanced"]["attr_truncation_limit"] = int(value)
@@ -646,9 +672,34 @@ def merge_configs(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, A
     return result
 
 
+_reported_unknown_options: set = set()
+
+
+def _warn_unknown_options(file_config: Dict[str, Any], path: str) -> None:
+    """Name the config file options this SDK version does not know; validation then ignores them.
+
+    A file written for a newer SDK version must not stop an older one from starting.
+    """
+    unknown = []
+    for section, values in file_config.items():
+        field = TracciaConfig.model_fields.get(section)
+        if field is None:
+            unknown.append(section)
+            continue
+        model = field.annotation
+        if isinstance(values, dict) and isinstance(model, type) and issubclass(model, BaseModel):
+            unknown.extend(f"{section}.{key}" for key in values if key not in model.model_fields)
+    # The file is reloaded on later calls (credentials lookup), so each file's set is reported once.
+    key = (str(path), tuple(unknown))
+    if unknown and key not in _reported_unknown_options:
+        _reported_unknown_options.add(key)
+        logger.warning("Ignoring unknown options in %s: %s", path, ", ".join(unknown))
+
+
 def load_config(
     config_file: Optional[str] = None,
-    overrides: Optional[Dict[str, Any]] = None
+    overrides: Optional[Dict[str, Any]] = None,
+    skip: Collection[str] = (),
 ) -> TracciaConfig:
     """
     Load and validate Traccia configuration from multiple sources.
@@ -662,6 +713,9 @@ def load_config(
     Args:
         config_file: Optional explicit path to config file
         overrides: Optional dict of explicit parameter overrides
+        skip: Flat option names set explicitly by the caller. The file's and the
+            environment's values for them are dropped before validation, so a value that
+            loses never stops startup.
         
     Returns:
         Validated TracciaConfig instance
@@ -674,17 +728,25 @@ def load_config(
     # 1. Load from config file (lowest priority)
     if config_file:
         file_config = load_toml_config(config_file)
+        _warn_unknown_options(file_config, config_file)
         merged_config = merge_configs(merged_config, file_config)
     else:
         # Try to find config file automatically
         found_config = find_config_file()
         if found_config:
             file_config = load_toml_config(found_config)
+            _warn_unknown_options(file_config, found_config)
             merged_config = merge_configs(merged_config, file_config)
     
     # 2. Override with environment variables (medium priority)
-    env_config = load_config_from_env()
+    env_config = load_config_from_env(skip=skip)
     merged_config = merge_configs(merged_config, env_config)
+    for flat_key in skip:
+        if flat_key in _FLAT_TO_NESTED:
+            section, key = _FLAT_TO_NESTED[flat_key]
+            section_values = merged_config.get(section)
+            if isinstance(section_values, dict):
+                section_values.pop(key, None)
     
     # 3. Override with explicit parameters (highest priority)
     if overrides:
@@ -723,6 +785,58 @@ def validate_config(
 
 
 # Backward compatibility functions
+# Flat option name (init()/start_tracing() keyword) -> (section, key) in traccia.toml.
+_FLAT_TO_NESTED: Dict[str, tuple] = {
+    # Tracing
+    "api_key": ("tracing", "api_key"),
+    "endpoint": ("tracing", "endpoint"),
+    "sample_rate": ("tracing", "sample_rate"),
+    "auto_start_trace": ("tracing", "auto_start_trace"),
+    "auto_trace_name": ("tracing", "auto_trace_name"),
+    "use_otlp": ("tracing", "use_otlp"),
+    "service_name": ("tracing", "service_name"),
+    # Exporters
+    "enable_console": ("exporters", "enable_console"),
+    "enable_file": ("exporters", "enable_file"),
+    "file_exporter_path": ("exporters", "file_exporter_path"),
+    "reset_trace_file": ("exporters", "reset_trace_file"),
+    # Instrumentation
+    "enable_patching": ("instrumentation", "enable_patching"),
+    "enable_token_counting": ("instrumentation", "enable_token_counting"),
+    "enable_costs": ("instrumentation", "enable_costs"),
+    "auto_instrument_tools": ("instrumentation", "auto_instrument_tools"),
+    "max_tool_spans": ("instrumentation", "max_tool_spans"),
+    "max_span_depth": ("instrumentation", "max_span_depth"),
+    "openai_agents": ("instrumentation", "openai_agents"),
+    "crewai": ("instrumentation", "crewai"),
+    "guardrail_heuristics": ("instrumentation", "guardrail_heuristics"),
+    "redact_pii": ("instrumentation", "redact_pii"),
+    # Rate limiting & Batching
+    "max_spans_per_second": ("rate_limiting", "max_spans_per_second"),
+    "max_queue_size": ("rate_limiting", "max_queue_size"),
+    "max_block_ms": ("rate_limiting", "max_block_ms"),
+    "max_export_batch_size": ("rate_limiting", "max_export_batch_size"),
+    "schedule_delay_millis": ("rate_limiting", "schedule_delay_millis"),
+    # Metrics
+    "enable_metrics": ("metrics", "enable_metrics"),
+    "metrics_endpoint": ("metrics", "metrics_endpoint"),
+    "metrics_sample_rate": ("metrics", "metrics_sample_rate"),
+    # Runtime
+    "session_id": ("runtime", "session_id"),
+    "user_id": ("runtime", "user_id"),
+    "tenant_id": ("runtime", "tenant_id"),
+    "project_id": ("runtime", "project_id"),
+    "agent_id": ("runtime", "agent_id"),
+    "agent_name": ("runtime", "agent_name"),
+    "env": ("runtime", "env"),
+    # Logging
+    "debug": ("logging", "debug"),
+    "enable_span_logging": ("logging", "enable_span_logging"),
+    # Advanced
+    "attr_truncation_limit": ("advanced", "attr_truncation_limit"),
+}
+
+
 def load_config_with_priority(
     config_file: Optional[str] = None,
     overrides: Optional[Dict[str, Any]] = None
@@ -747,55 +861,7 @@ def load_config_with_priority(
             "advanced": {}
         }
         
-        # Map flat keys to nested structure
-        flat_to_nested = {
-            # Tracing
-            "api_key": ("tracing", "api_key"),
-            "endpoint": ("tracing", "endpoint"),
-            "sample_rate": ("tracing", "sample_rate"),
-            "auto_start_trace": ("tracing", "auto_start_trace"),
-            "auto_trace_name": ("tracing", "auto_trace_name"),
-            "use_otlp": ("tracing", "use_otlp"),
-            "service_name": ("tracing", "service_name"),
-            # Exporters
-            "enable_console": ("exporters", "enable_console"),
-            "enable_file": ("exporters", "enable_file"),
-            "file_exporter_path": ("exporters", "file_exporter_path"),
-            "reset_trace_file": ("exporters", "reset_trace_file"),
-            # Instrumentation
-            "enable_patching": ("instrumentation", "enable_patching"),
-            "enable_token_counting": ("instrumentation", "enable_token_counting"),
-            "enable_costs": ("instrumentation", "enable_costs"),
-            "auto_instrument_tools": ("instrumentation", "auto_instrument_tools"),
-            "max_tool_spans": ("instrumentation", "max_tool_spans"),
-            "max_span_depth": ("instrumentation", "max_span_depth"),
-            "openai_agents": ("instrumentation", "openai_agents"),
-            "crewai": ("instrumentation", "crewai"),
-            "guardrail_heuristics": ("instrumentation", "guardrail_heuristics"),
-            # Rate limiting & Batching
-            "max_spans_per_second": ("rate_limiting", "max_spans_per_second"),
-            "max_queue_size": ("rate_limiting", "max_queue_size"),
-            "max_block_ms": ("rate_limiting", "max_block_ms"),
-            "max_export_batch_size": ("rate_limiting", "max_export_batch_size"),
-            "schedule_delay_millis": ("rate_limiting", "schedule_delay_millis"),
-            # Metrics
-            "enable_metrics": ("metrics", "enable_metrics"),
-            "metrics_endpoint": ("metrics", "metrics_endpoint"),
-            "metrics_sample_rate": ("metrics", "metrics_sample_rate"),
-            # Runtime
-            "session_id": ("runtime", "session_id"),
-            "user_id": ("runtime", "user_id"),
-            "tenant_id": ("runtime", "tenant_id"),
-            "project_id": ("runtime", "project_id"),
-            "agent_id": ("runtime", "agent_id"),
-            "agent_name": ("runtime", "agent_name"),
-            "env": ("runtime", "env"),
-            # Logging
-            "debug": ("logging", "debug"),
-            "enable_span_logging": ("logging", "enable_span_logging"),
-            # Advanced
-            "attr_truncation_limit": ("advanced", "attr_truncation_limit"),
-        }
+        flat_to_nested = _FLAT_TO_NESTED
         
         for flat_key, value in overrides.items():
             if flat_key in flat_to_nested:
@@ -804,3 +870,38 @@ def load_config_with_priority(
     
     config = load_config(config_file=config_file, overrides=nested_overrides)
     return config.to_flat_dict()
+
+
+def load_set_config(
+    config_file: Optional[str] = None,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Options the config file or the environment set, as a flat dict (environment over file).
+
+    Defaults are left out so the caller's own defaults apply, and a False or 0 that was
+    set is kept. ``overrides`` are the explicit arguments (flat names). They are left out
+    of the result, since the caller applies them as given. The exporter choice among them
+    takes part in validation, so "use_otlp is false and no other exporter" is checked
+    against the final choice.
+
+    Raises:
+        ConfigError: If a value is invalid
+    """
+    overrides = {k: v for k, v in (overrides or {}).items() if v is not None and k in _FLAT_TO_NESTED}
+    nested: Dict[str, Dict[str, Any]] = {}
+    for flat_key in ("use_otlp", "enable_console", "enable_file"):
+        if flat_key in overrides:
+            section, key = _FLAT_TO_NESTED[flat_key]
+            nested.setdefault(section, {})[key] = overrides[flat_key]
+
+    # Explicit options win, so the file's and environment's values for them are not validated.
+    config = load_config(config_file=config_file, overrides=nested or None, skip=set(overrides))
+    result: Dict[str, Any] = {}
+    for flat_key, (section, key) in _FLAT_TO_NESTED.items():
+        if flat_key in overrides:
+            continue
+        section_model = getattr(config, section)
+        if key in section_model.model_fields_set:
+            result[flat_key] = getattr(section_model, key)
+    return result

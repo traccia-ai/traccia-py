@@ -52,6 +52,8 @@ _init_export_processors: List[Any] = []
 # The provider's resource before the first start_tracing(), as (provider, OTel attributes, resource
 # dict). Each start builds on it, so a setting a later run omits does not carry over.
 _resource_before_init: Optional[Tuple[TracerProvider, dict, dict]] = None
+# traccia.toml / environment exporter names -> start_tracing() parameter names
+_EXPORTER_ALIASES = {"enable_console": "enable_console_exporter", "enable_file": "enable_file_exporter"}
 
 
 def _configure_governance(config: dict, config_file: Optional[str]) -> None:
@@ -138,22 +140,43 @@ def init(
     if kwargs.get("load_env", True) is not False:
         sdk_config.load_dotenv()
 
-    # Load config file if exists (lowest priority)
-    merged_config = {}
-    if config_file or sdk_config.find_config_file():
-        file_config = sdk_config.load_config_with_priority(config_file=config_file)
-        merged_config.update(file_config)
-    
-    # Override with explicit parameters (highest priority)
+    # Explicit arguments, with the config file's short exporter names mapped to start_tracing()'s.
+    # The full name wins when both are passed.
+    explicit = {key: value for key, value in kwargs.items() if value is not None}
     if api_key is not None:
-        merged_config['api_key'] = api_key
-    for key, value in kwargs.items():
-        if value is not None:
-            merged_config[key] = value
-    
+        explicit['api_key'] = api_key
+    # Named parameters are explicit too, so an invalid file or environment value for them is skipped.
+    if auto_start_trace is not None:
+        explicit['auto_start_trace'] = auto_start_trace
+    if auto_trace_name is not None:
+        explicit['auto_trace_name'] = auto_trace_name
+    for short_key, full_key in _EXPORTER_ALIASES.items():
+        if short_key in explicit:
+            value = explicit.pop(short_key)
+            explicit.setdefault(full_key, value)
+    # project is an alias of project_id; an explicit one must beat TRACCIA_PROJECT_ID, and
+    # project_id wins when both are passed.
+    if "project" in explicit:
+        explicit.setdefault("project_id", explicit.pop("project"))
+
+    # Explicit > environment > config file > start_tracing() default (TRC-296). Only values
+    # the environment or file set are taken, so a False or 0 there counts and an unset one
+    # does not overwrite an explicit argument.
+    explicit_short_names = dict(explicit)
+    for short_key, full_key in _EXPORTER_ALIASES.items():
+        if full_key in explicit_short_names:
+            explicit_short_names[short_key] = explicit_short_names.pop(full_key)
+    if explicit.get("exporter") is not None:
+        # A custom exporter replaces OTLP, so a use_otlp=false anywhere leaves it as the exporter.
+        explicit_short_names["use_otlp"] = True
+    merged_config = sdk_config.load_set_config(config_file=config_file, overrides=explicit_short_names)
+    for short_key, full_key in _EXPORTER_ALIASES.items():
+        if short_key in merged_config:
+            merged_config[full_key] = merged_config.pop(short_key)
+    merged_config.update(explicit)
+
     # Handle auto_start_trace and auto_trace_name - these are init() specific, not start_tracing().
-    # A value passed to init() wins; the config file (with its defaults) only fills in when it is not set.
-    # Without a config file, the environment (TRACCIA_AUTO_START_TRACE) still applies.
+    # A value passed to init() wins, then the environment, then the config file.
     config_auto_start = merged_config.pop('auto_start_trace', None)
     if config_auto_start is None:
         config_auto_start = sdk_config.get_env_value('auto_start_trace') or False
@@ -165,17 +188,7 @@ def init(
     # Store auto-trace config before calling start_tracing
     config_trace_name = merged_config.pop('auto_trace_name', None) or sdk_config.get_env_value('auto_trace_name') or "root"
     _auto_trace_name = auto_trace_name if auto_trace_name is not None else config_trace_name
-    
-    # Map config file keys to start_tracing() parameter names
-    # Config file uses shorter names, start_tracing() uses full names
-    key_mapping = {
-        'enable_console': 'enable_console_exporter',
-        'enable_file': 'enable_file_exporter',
-    }
-    for old_key, new_key in key_mapping.items():
-        if old_key in merged_config:
-            merged_config[new_key] = merged_config.pop(old_key)
-    
+
     # Extract rate limiting config to pass separately to start_tracing
     rate_limit_config = {
         'max_spans_per_second': merged_config.pop('max_spans_per_second', None),
@@ -414,7 +427,7 @@ def start_tracing(
     *,
     api_key: Optional[str] = None,
     endpoint: Optional[str] = None,
-    sample_rate: float = 1.0,
+    sample_rate: Optional[float] = None,  # Not set: TRACCIA_SAMPLE_RATE, else 1.0
     max_queue_size: int = 5000,
     max_export_batch_size: int = 512,
     schedule_delay_millis: int = 5000,
@@ -444,7 +457,7 @@ def start_tracing(
     agent_id: Optional[str] = None,
     agent_name: Optional[str] = None,
     env: Optional[str] = None,
-    debug: bool = False,
+    debug: Optional[bool] = None,  # Not set: TRACCIA_DEBUG / AGENT_DASHBOARD_DEBUG, else False
     attr_truncation_limit: Optional[int] = None,
     service_name: Optional[str] = None,
     max_spans_per_second: Optional[float] = None,  # Rate limiting
@@ -488,7 +501,11 @@ def start_tracing(
     
     # Flat dict — nested load_config_from_env() would hide api_key/endpoint
     # under tracing.* and OTLP would export with no Authorization header.
-    env_cfg = sdk_config.load_config_from_env(flat=True)
+    # Only api_key, endpoint and sample_rate are read here; init() already resolved the rest, so
+    # an overridden variable must not be parsed again. An explicit sample rate wins, so its
+    # variable is not read either (a bad value there must not stop startup).
+    env_needed = {"api_key", "endpoint"} | ({"sample_rate"} if sample_rate is None else set())
+    env_cfg = sdk_config.load_config_from_env(flat=True, skip=set(sdk_config.ENV_VAR_MAPPING) - env_needed)
 
     # Apply any explicit overrides
     if api_key:
@@ -506,10 +523,9 @@ def start_tracing(
     endpoint = env_cfg.get("endpoint") or endpoint
     # Policy, prompts and evals use this key/endpoint pair when it has a key.
     client_config.set_client_config(key, endpoint or DEFAULT_OTLP_TRACE_ENDPOINT)
-    try:
-        sample_rate = float(env_cfg.get("sample_rate", sample_rate))
-    except Exception:
-        sample_rate = sample_rate
+    if sample_rate is None:
+        # An explicit rate, 0 included, wins over TRACCIA_SAMPLE_RATE (TRC-296).
+        sample_rate = env_cfg.get("sample_rate", 1.0)
 
     # Prompt runtime cache — configurable via init(prompt_cache_ttl_s=...) or TRACCIA_PROMPT_CACHE_TTL_S
     _prompt_ttl = prompt_cache_ttl_s
@@ -534,7 +550,7 @@ def start_tracing(
         pass
 
     # Validate exporter configuration when OTLP is disabled
-    if not use_otlp and not (enable_console_exporter or enable_file_exporter):
+    if not use_otlp and not exporter and not (enable_console_exporter or enable_file_exporter):
         from traccia.errors import ConfigError
         raise ConfigError(
             "When use_otlp is false, you must enable either console or file exporter.",
@@ -716,7 +732,7 @@ def start_tracing(
     if _gr_heur is None:
         _gv = sdk_config.get_env_value("guardrail_heuristics")
         if _gv is not None:
-            _gr_heur = _gv.lower() in ("true", "1", "yes")
+            _gr_heur = sdk_config.env_bool(_gv)
     if _gr_heur is None:
         _gr_heur = True
     try:
@@ -767,7 +783,7 @@ def start_tracing(
     if _redact_pii is None:
         _redact_env = sdk_config.get_env_value("redact_pii") or sdk_config.get_env_value("TRACCIA_REDACT_PII")
         if _redact_env is not None:
-            _redact_pii = str(_redact_env).strip().lower() in ("1", "true", "yes", "on")
+            _redact_pii = sdk_config.env_bool(_redact_env)
     if _hipaa_enabled and _redact_pii is None:
         _redact_pii = True  # recommend on for HIPAA; still not a hard block when False
     if _redact_pii:
@@ -1121,11 +1137,14 @@ def _resolve_agent_config_path() -> Optional[str]:
     return None
 
 
-def _resolve_debug(cli_value: bool) -> bool:
-    raw = os.getenv("AGENT_DASHBOARD_DEBUG")
-    if raw is None:
+def _resolve_debug(cli_value: Optional[bool]) -> bool:
+    """Explicit > TRACCIA_DEBUG > AGENT_DASHBOARD_DEBUG (legacy) > False."""
+    if cli_value is not None:
         return bool(cli_value)
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+    raw = sdk_config.get_env_value("debug")
+    if raw is None:
+        return False
+    return sdk_config.env_bool(raw)
 
 
 def _resolve_tenant_id(cli_value: Optional[str]) -> str:

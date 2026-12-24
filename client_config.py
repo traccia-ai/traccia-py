@@ -48,7 +48,9 @@ def resolve_credentials(
 
     from traccia.config import load_config
 
-    cfg = load_config()
+    # Only the key and endpoint are read, so the exporter choice (use_otlp false with a
+    # custom exporter is valid) is not checked again here.
+    cfg = load_config(skip=("use_otlp",))
     key = api_key or cfg.tracing.api_key or os.environ.get("TRACCIA_API_KEY")
     traces = endpoint or cfg.tracing.endpoint or os.environ.get("TRACCIA_ENDPOINT")
     return key, traces
