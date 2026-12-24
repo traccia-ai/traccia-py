@@ -44,3 +44,17 @@ def test_unrelated_and_missing_headers_still_give_no_parent():
     assert extract_traceparent({}) is None
     assert extract_trace_context({"X-Request-Id": "abc"}) is None
     assert extract_traceparent({"Traceparent": "not-a-traceparent"}) is None
+
+
+def test_exact_header_name_wins_over_other_cases():
+    for headers in (
+        {"traceparent": TRACEPARENT, "Traceparent": "bad"},
+        {"Traceparent": "bad", "traceparent": TRACEPARENT},
+        {"Traceparent": TRACEPARENT, "TRACEPARENT": "bad"},
+    ):
+        for extract in (extract_traceparent, extract_trace_context):
+            context = extract(headers)
+            assert context is not None, headers
+            assert context.trace_id == TRACE_ID
+
+    assert extract_tracestate({"Tracestate": "a=1", "tracestate": "b=2"}) == "b=2"
