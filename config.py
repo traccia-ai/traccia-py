@@ -478,7 +478,10 @@ def load_toml_config(path: str) -> Dict[str, Any]:
                 )
         
         # utf-8-sig: Windows PowerShell 5.1 writes UTF-8 with a BOM, which neither library accepts
-        with open(path, "r", encoding="utf-8-sig") as f:
+        # tomli gets the line endings as written, so it still rejects a bare CR. The toml library
+        # needs them translated: it drops a multi-line string with CRLF endings.
+        newline = "" if toml_lib.__name__ == "tomli" else None
+        with open(path, "r", encoding="utf-8-sig", newline=newline) as f:
             return toml_lib.loads(f.read())
     
     except Exception as e:
