@@ -6,7 +6,7 @@ import json
 import os
 from typing import Any, Dict, Optional
 
-from traccia.processors.cost_engine import compute_cost
+from traccia.processors.cost_engine import billed_output_tokens, compute_cost
 from traccia.tracer.provider import SpanProcessor
 from traccia import runtime_config
 
@@ -138,7 +138,11 @@ class AgentEnrichmentProcessor(SpanProcessor):
         if "llm.cost.usd" not in attrs:
             model = attrs.get("llm.model")
             prompt_tokens = attrs.get("llm.usage.prompt_tokens") or 0
-            completion_tokens = attrs.get("llm.usage.completion_tokens") or 0
+            completion_tokens = billed_output_tokens(
+                attrs.get("llm.usage.completion_tokens"),
+                attrs.get("llm.usage.thought_tokens"),
+                attrs.get("llm.vendor"),
+            ) or 0
             cache_read_tokens = attrs.get("llm.usage.cache_read_tokens") or 0
             cache_write_tokens = attrs.get("llm.usage.cache_write_tokens") or 0
             if model and (prompt_tokens or completion_tokens or cache_read_tokens or cache_write_tokens):
