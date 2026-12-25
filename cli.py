@@ -389,7 +389,7 @@ def _load_dotenv_if_present() -> None:
     if not os.path.exists(env_path):
         return
     try:
-        with open(env_path, encoding="utf-8") as fh:
+        with open(env_path, encoding="utf-8-sig") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:

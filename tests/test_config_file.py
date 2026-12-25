@@ -37,6 +37,22 @@ enable_patching = false
             finally:
                 os.unlink(f.name)
     
+    def test_files_saved_with_a_bom(self):
+        """Windows PowerShell 5.1 writes UTF-8 with a BOM."""
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_path = Path(tmp) / "traccia.toml"
+            toml_path.write_text("[tracing]\nsample_rate = 0.5\n", encoding="utf-8-sig")
+            env_path = Path(tmp) / ".env"
+            env_path.write_text("TRACCIA_BOM_TEST=1\n", encoding="utf-8-sig")
+
+            self.assertEqual(config.load_toml_config(str(toml_path))["tracing"]["sample_rate"], 0.5)
+            try:
+                config.load_dotenv(str(env_path))
+                self.assertEqual(os.environ.get("TRACCIA_BOM_TEST"), "1")
+            finally:
+                for key in [k for k in os.environ if k.endswith("TRACCIA_BOM_TEST")]:
+                    del os.environ[key]
+    
     def test_load_toml_config_missing_file(self):
         """Test that loading missing file returns empty dict."""
         loaded = config.load_toml_config("/nonexistent/file.toml")
