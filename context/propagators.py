@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, Optional, Any
 
 from opentelemetry.propagate import inject as otel_inject, extract as otel_extract
+from opentelemetry.propagators.textmap import DefaultGetter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from opentelemetry.trace import get_current_span, set_span_in_context
 from opentelemetry.trace import SpanContext as OTelSpanContext, TraceFlags, TraceState
@@ -84,6 +85,31 @@ def parse_tracestate(header_value: str) -> Dict[str, str]:
     return result
 
 
+def _header_key(headers: Dict[str, str], name: str) -> str:
+    """The key that holds the header *name* (lowercase) in *headers*.
+
+    An exact match wins over one in another case, then the first one wins.
+    """
+    if name in headers:
+        return name
+    return next((key for key in headers if str(key).lower() == name), name)
+
+
+class _HeaderGetter(DefaultGetter):
+    """Looks headers up case-insensitively.
+
+    HTTP header names are case-insensitive (RFC 9110), but OpenTelemetry's
+    default getter needs the exact key ``traceparent``, so a server that passes
+    its headers through as ``Traceparent`` would lose the incoming parent.
+    """
+
+    def get(self, carrier, key):
+        return super().get(carrier, _header_key(carrier, key))
+
+
+_header_getter = _HeaderGetter()
+
+
 def parse_traceparent(header_value: str) -> Optional[SpanContext]:
     """
     Parse a traceparent header into a SpanContext.
@@ -159,10 +185,11 @@ def extract_traceparent(headers: Dict[str, str]) -> Optional[SpanContext]:
     """
     Extract traceparent header from headers and parse it.
     
+    Header names are matched case-insensitively.
     Uses OpenTelemetry's extract() function.
     """
     # Use OTel to extract
-    ctx = _propagator.extract(carrier=headers)
+    ctx = _propagator.extract(headers, getter=_header_getter)
     
     # Get span from context
     span = get_current_span(context=ctx)
@@ -180,21 +207,18 @@ def extract_tracestate(headers: Dict[str, str]) -> Optional[str]:
     
     Returns the raw tracestate string.
     """
-    # Case-insensitive lookup
-    for key, value in headers.items():
-        if key.lower() == "tracestate":
-            return value
-    return None
+    return headers.get(_header_key(headers, "tracestate"))
 
 
 def extract_trace_context(headers: Dict[str, str]) -> Optional[SpanContext]:
     """
     Extract both traceparent and tracestate and return a combined SpanContext.
     
+    Header names are matched case-insensitively.
     Uses OpenTelemetry's extract() function.
     """
     # Use OTel to extract both
-    ctx = _propagator.extract(carrier=headers)
+    ctx = _propagator.extract(headers, getter=_header_getter)
     
     # Get span from context
     span = get_current_span(context=ctx)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import requests
 
@@ -120,7 +120,7 @@ def fetch_prompt_runtime(
     else:
         params["label"] = "production"
 
-    url = f"{base_url}{DEFAULT_RUNTIME_PATH.format(name=name)}"
+    url = f"{base_url}{DEFAULT_RUNTIME_PATH.format(name=quote(name, safe=''))}"
     if params:
         url = f"{url}?{urlencode(params)}"
 

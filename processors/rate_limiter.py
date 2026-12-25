@@ -81,8 +81,8 @@ class RateLimiter:
         Behavior:
         1. If unlimited (disabled), always return True
         2. Try to acquire a token immediately
-        3. If no token, block for up to max_block_ms
-        4. If still no token after blocking, drop and return False
+        3. If no token, block until the next one if it is due within max_block_ms
+        4. Otherwise drop and return False
         
         Args:
             span: Optional span for logging purposes
@@ -108,14 +108,16 @@ class RateLimiter:
             if self.max_block_ms > 0:
                 block_start = time.time()
                 blocked_ms = 0
+                # Time until the next token; if it is past max_block_ms, drop now
+                wait_ms = (1.0 - self._tokens) / self.max_spans_per_second * 1000
                 
-                while blocked_ms < self.max_block_ms:
-                    # Release lock briefly to allow other threads
+                while blocked_ms + wait_ms <= self.max_block_ms:
+                    # Release lock while waiting to allow other threads
                     self._lock.release()
-                    time.sleep(0.001)  # Sleep 1ms
+                    time.sleep(wait_ms / 1000)
                     self._lock.acquire()
                     
-                    # Refill and try again
+                    # Refill and try again (another thread may have taken the token)
                     self._refill_tokens()
                     if self._tokens >= 1.0:
                         self._tokens -= 1.0
@@ -123,6 +125,7 @@ class RateLimiter:
                         return True
                     
                     blocked_ms = (time.time() - block_start) * 1000
+                    wait_ms = (1.0 - self._tokens) / self.max_spans_per_second * 1000
             
             # Still no tokens after blocking - drop the span
             self._dropped_spans += 1

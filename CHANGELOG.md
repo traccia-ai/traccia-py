@@ -7,11 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
+- Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
+- `load_prompt()` and the dataset and scorer names given to `evaluate()` are encoded in the request URL, as in the Node SDK. Before, a name with `#`, `?` or `/` asked the server for another name: `load_prompt("C# review", version=3)` requested the prompt `C` and dropped the version
+- With `max_spans_per_second` set, a span over the limit is dropped at once when the next token is more than `max_block_ms` away. Before, the thread that ended the span slept in 1 ms steps for the whole `max_block_ms` (100 ms by default) and then dropped the span anyway. A span whose token is due within `max_block_ms` now sleeps once until then instead of waking every millisecond
 - OpenAI Responses calls that pass `input` as messages with `input_text` parts record the prompt text in `llm.prompt` and `llm.openai.input`, and so do earlier assistant replies sent back as `output_text` parts. Before, only parts of type `text` were read, which the Responses API does not use, so the prompt was missing from the span
 - `redact_pii` masks US phone numbers written as `(415) 555-2671`, `415 555 2671` or `+14155552671`. Before, only `415-555-2671`, `415.555.2671` and `4155552671` were masked.
 - Guardrail detection reports Claude responses that Anthropic's safety classifiers stopped (`stop_reason: "refusal"`). Before, it looked only for `content_filter` and `content_filtered`, which the Messages API does not send, so these blocks were missing from the findings and the summary.
 - OpenAI and Groq chat spans record messages passed as SDK objects, such as `resp.choices[0].message` appended to the history in a tool-calling loop. Before, `llm.prompt` and the recorded messages left those turns out, and an OpenAI call whose dict messages had no content (or that had none) raised `AttributeError` before the request was sent
 - OpenAI chat calls given `messages` as a generator send those messages. Before, tracing read the generator first and the request went out with an empty list
+- `@observe(as_type="llm", skip_args=["messages"])` (or `["prompt"]`) no longer records the skipped argument as `llm.prompt`. Before, only the attribute named after the argument was left out
 
 ## [0.1.38] - 2026-12-23
 
