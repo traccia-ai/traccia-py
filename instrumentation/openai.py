@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from typing import Any, Dict, Optional, Callable
 from traccia.tracer.span import SpanStatus
 
@@ -232,11 +233,10 @@ def patch_openai() -> bool:
         # Keep only JSON-friendly, small fields to avoid huge/sensitive payloads.
         slim = []
         for m in list(messages)[:50]:
-            if not isinstance(m, dict):
-                continue
-            role = m.get("role")
-            name = m.get("name")
-            content = m.get("content")
+            # A dict, or the SDK's own message appended from resp.choices[0].message.
+            role = _field(m, "role")
+            name = _field(m, "name")
+            content = _field(m, "content")
             if isinstance(content, (list, dict)):
                 content = str(content)
             elif content is not None and not isinstance(content, str):
@@ -263,12 +263,13 @@ def patch_openai() -> bool:
         messages = kwargs.get("messages")
         if messages is None and len(args) >= 2:
             messages = args[1]
-        if not messages:
+        # Reading an iterator here would leave no messages for the request itself.
+        if not messages or isinstance(messages, Iterator):
             return None
         parts = []
         for m in messages:
-            content = m.get("content")
-            role = m.get("role")
+            content = _field(m, "content")
+            role = _field(m, "role")
             if content:
                 parts.append(f"{role}: {content}" if role else str(content))
         return "\n".join(parts) if parts else None

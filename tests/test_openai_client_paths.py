@@ -1,6 +1,7 @@
 """AsyncOpenAI chat completions and sync OpenAI Responses calls are traced (#116)."""
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -147,3 +148,123 @@ def test_async_chat_error_marks_span_failed(traced: InMemorySpanExporter) -> Non
     spans = traced.get_finished_spans()
     assert [s.name for s in spans] == ["llm.openai.chat.completions"]
     assert not spans[0].status.is_ok
+
+
+TOOL_CALL = {
+    "id": "call_1",
+    "type": "function",
+    "function": {"name": "capital", "arguments": "{}"},
+}
+
+
+def _typed(message: Any) -> Any:
+    from openai.types.chat import ChatCompletionMessage
+
+    return ChatCompletionMessage(**message)
+
+
+def _send_chat(messages: Any, use_async: bool) -> Any:
+    """Send *messages* through the real client; return the messages in the request body."""
+    bodies = []
+
+    def respond(request: Any) -> Any:
+        bodies.append(json.loads(request.content))
+        return _respond(request)
+
+    transport = httpx.MockTransport(respond)
+    options = {"api_key": "fixture-key", "base_url": "https://provider.invalid/v1"}
+
+    async def go() -> None:
+        async with openai.AsyncOpenAI(
+            http_client=httpx.AsyncClient(transport=transport), **options
+        ) as client:
+            await client.chat.completions.create(model="gpt-4o-mini", messages=messages)
+
+    if use_async:
+        asyncio.run(go())
+    else:
+        with openai.OpenAI(
+            http_client=httpx.Client(transport=transport), **options
+        ) as client:
+            client.chat.completions.create(model="gpt-4o-mini", messages=messages)
+    assert len(bodies) == 1
+    return bodies[0]["messages"]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("typed", [False, True], ids=["dict", "typed"])
+@pytest.mark.parametrize(
+    "history,prompt",
+    [
+        pytest.param(
+            [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": "Paris"},
+                {"role": "user", "content": "Q2"},
+            ],
+            "user: Q1\nassistant: Paris\nuser: Q2",
+            id="mixed",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
+                {"role": "tool", "content": "Paris", "tool_call_id": "call_1"},
+            ],
+            "user: Q1\ntool: Paris",
+            id="tool-loop",
+        ),
+        pytest.param(
+            [{"role": "assistant", "content": "Paris"}],
+            "assistant: Paris",
+            id="assistant-only",
+        ),
+        pytest.param(
+            [{"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]}],
+            None,
+            id="tool-call-only",
+        ),
+    ],
+)
+def test_chat_history_is_recorded_for_dict_and_sdk_messages(
+    traced: InMemorySpanExporter,
+    history: Any,
+    prompt: Any,
+    typed: bool,
+    use_async: bool,
+) -> None:
+    """An assistant turn appended as the SDK's own message is recorded like its dict form."""
+    messages = [_typed(m) if typed and m["role"] == "assistant" else m for m in history]
+
+    sent = _send_chat(messages, use_async)
+
+    assert [(m["role"], m.get("content")) for m in sent] == [
+        (m["role"], m["content"]) for m in history
+    ]
+    _assert_one_span(traced, "llm.openai.chat.completions")
+    attributes = traced.get_finished_spans()[0].attributes
+    assert attributes.get("llm.prompt") == prompt
+    assert json.loads(attributes["llm.openai.messages"]) == [
+        {"role": m["role"], "content": m["content"]} for m in history
+    ]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_chat_messages_from_a_generator_still_reach_openai(
+    traced: InMemorySpanExporter, use_async: bool
+) -> None:
+    """Tracing does not read a one-shot iterable, which would send an empty request."""
+    history = [
+        {"role": "user", "content": "Q1"},
+        {"role": "assistant", "content": "Paris"},
+    ]
+
+    sent = _send_chat(
+        (_typed(m) if m["role"] == "assistant" else m for m in history), use_async
+    )
+
+    assert [(m["role"], m["content"]) for m in sent] == [
+        ("user", "Q1"),
+        ("assistant", "Paris"),
+    ]
+    _assert_one_span(traced, "llm.openai.chat.completions")
