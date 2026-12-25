@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 from uuid import UUID
 
 import requests
@@ -51,7 +52,7 @@ def _request(
 
 
 def fetch_dataset(name_or_id: str, **cred) -> Dict[str, Any]:
-    return _request("GET", f"/api/v1/eval-runtime/datasets/{name_or_id}", **cred)
+    return _request("GET", f"/api/v1/eval-runtime/datasets/{quote(name_or_id, safe='')}", **cred)
 
 
 def fetch_dataset_items(dataset_id: str, **cred) -> List[Dict[str, Any]]:
@@ -80,7 +81,7 @@ def create_ephemeral_dataset(
 
 
 def fetch_scorer(name_or_id: str, **cred) -> Dict[str, Any]:
-    return _request("GET", f"/api/v1/eval-runtime/scorers/{name_or_id}", **cred)
+    return _request("GET", f"/api/v1/eval-runtime/scorers/{quote(name_or_id, safe='')}", **cred)
 
 
 def score_remote(
