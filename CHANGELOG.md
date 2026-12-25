@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- Every span carries `session.id` and `user.id`, read when the span starts, and `set_session_id()` / `set_user_id()` called after `init()` apply to the spans that start after the call. Before, both ids were only resource attributes fixed by `init()`, so the dashboard, which reads a trace's session from its spans, showed no session, and the setters changed nothing sent to Traccia (only the file exporter read them again). Ids passed as span attributes are kept
 - `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
 - Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
 - `load_prompt()` and the dataset and scorer names given to `evaluate()` are encoded in the request URL, as in the Node SDK. Before, a name with `#`, `?` or `/` asked the server for another name: `load_prompt("C# review", version=3)` requested the prompt `C` and dropped the version
