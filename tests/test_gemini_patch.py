@@ -329,6 +329,25 @@ def test_sync_call_settles_computed_cost(monkeypatch, fake_tracer):
     assert settles == [{"actual_usd": 0.25}]
 
 
+def test_thinking_tokens_are_priced_as_output(monkeypatch, fake_tracer):
+    """The settled cost covers the thinking tokens; the span keeps the provider's own counts."""
+    from traccia.governance import pep
+
+    priced = []
+    monkeypatch.setattr(pep, "enforce_llm_call", lambda kwargs, vendor=None: None)
+    monkeypatch.setattr(pep, "finish_llm_call", lambda d, **kw: None)
+    monkeypatch.setattr(gemini_mod, "_compute_cost", lambda *a: priced.append(a))
+
+    sync_cls, async_cls = _make_fake_interaction_classes()
+    _install_primary_sdk(monkeypatch, sync_cls, async_cls)
+    assert patch_gemini() is True
+
+    sync_cls().create(model="models/gemini-flash-latest", input="hi")
+
+    assert priced == [("models/gemini-flash-latest", 14, 7 + 3)]
+    assert fake_tracer.spans[-1].attributes["llm.usage.completion_tokens"] == 7
+
+
 def test_sync_reshaped_model_is_recorded_priced_and_settled(monkeypatch, fake_tracer):
     """A policy reshape swaps kwargs["model"]; span, pricing, and Spend Cap must follow it."""
     from traccia.governance import pep

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from traccia.processors.cost_engine import billed_output_tokens
 from traccia.tracer.span import SpanStatus
 
 _patched = False
@@ -173,7 +174,9 @@ def _populate_span(span, resp, model, t0):
 
     # Metrics
     duration_val = time.perf_counter() - t0
-    cost_val = _compute_cost(model, input_tok, output_tok)
+    cost_val = _compute_cost(
+        model, input_tok, billed_output_tokens(output_tok, thought_tok, "google_gemini")
+    )
     _record_llm_metrics(
         model=model,
         input_tokens=input_tok,

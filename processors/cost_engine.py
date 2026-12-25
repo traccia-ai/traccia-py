@@ -164,6 +164,21 @@ def match_pricing_model_key(
 # Core cost formula
 # ---------------------------------------------------------------------------
 
+def billed_output_tokens(
+    completion_tokens: Optional[int],
+    thought_tokens: Optional[int],
+    vendor: Optional[str],
+) -> Optional[int]:
+    """Output tokens to price for one call, or None when no output count is known.
+
+    Gemini reports thinking tokens apart from the visible output and bills them at the output
+    rate. Other providers already count reasoning tokens in the completion.
+    """
+    if vendor == "google_gemini" and thought_tokens:
+        return int(completion_tokens or 0) + int(thought_tokens)
+    return completion_tokens
+
+
 def compute_cost_detail(
     model: str,
     prompt_tokens: int,

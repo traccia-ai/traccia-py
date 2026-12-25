@@ -6,7 +6,7 @@ import logging
 import threading
 from typing import Any, Dict, Optional
 
-from traccia.processors.cost_engine import compute_cost_detail
+from traccia.processors.cost_engine import billed_output_tokens, compute_cost_detail
 from traccia.tracer.provider import SpanProcessor
 
 logger = logging.getLogger(__name__)
@@ -112,6 +112,11 @@ class CostAnnotatingProcessor(SpanProcessor):
             prompt = span.attributes.get("llm.usage.input_tokens")
         if completion is None:
             completion = span.attributes.get("llm.usage.output_tokens")
+        completion = billed_output_tokens(
+            completion,
+            span.attributes.get("llm.usage.thought_tokens"),
+            span.attributes.get("llm.vendor"),
+        )
         cache_read = span.attributes.get("llm.usage.cache_read_tokens") or 0
         cache_write = span.attributes.get("llm.usage.cache_write_tokens") or 0
 
