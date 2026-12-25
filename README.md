@@ -17,7 +17,7 @@ An open-source Python SDK for tracing, evaluations, prompt management, and runti
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/traccia-ai/traccia-py?style=social)](https://github.com/traccia-ai/traccia-py/stargazers)
 
-[Docs](https://traccia.ai/docs/) · [Quickstart](https://traccia.ai/docs/sdk/quickstart/) · [TypeScript SDK](https://github.com/traccia-ai/traccia-node) · [Free account](https://app.traccia.ai/) · [Changelog](CHANGELOG.md)
+[Platform](https://traccia.ai/) · [Docs](https://traccia.ai/docs/) · [Quickstart](https://traccia.ai/docs/sdk/quickstart/) · [TypeScript SDK](https://github.com/traccia-ai/traccia-node) · [Free account](https://app.traccia.ai/) · [Changelog](CHANGELOG.md)
 
 </div>
 
