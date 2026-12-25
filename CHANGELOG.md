@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
 - `load_prompt()` and the dataset and scorer names given to `evaluate()` are encoded in the request URL, as in the Node SDK. Before, a name with `#`, `?` or `/` asked the server for another name: `load_prompt("C# review", version=3)` requested the prompt `C` and dropped the version
 - With `max_spans_per_second` set, a span over the limit is dropped at once when the next token is more than `max_block_ms` away. Before, the thread that ended the span slept in 1 ms steps for the whole `max_block_ms` (100 ms by default) and then dropped the span anyway. A span whose token is due within `max_block_ms` now sleeps once until then instead of waking every millisecond
 - OpenAI Responses calls that pass `input` as messages with `input_text` parts record the prompt text in `llm.prompt` and `llm.openai.input`, and so do earlier assistant replies sent back as `output_text` parts. Before, only parts of type `text` were read, which the Responses API does not use, so the prompt was missing from the span
