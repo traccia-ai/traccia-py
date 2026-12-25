@@ -118,7 +118,7 @@ def _openai_httpx() -> Any:
     raise RuntimeError("could not find the HTTP library the openai client uses")
 
 
-def _call(body: Dict[str, Any]) -> Any:
+def _call(body: Dict[str, Any], prompt: Any = "Fixture prompt") -> Any:
     import openai
 
     httpx = _openai_httpx()
@@ -135,7 +135,7 @@ def _call(body: Dict[str, Any]) -> Any:
             base_url="https://provider.invalid/v1",
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
         ) as client:
-            return await client.responses.create(model="gpt-4o-mini", input="Fixture prompt")
+            return await client.responses.create(model="gpt-4o-mini", input=prompt)
 
     result = asyncio.run(go())
     assert len(requests) == 1
@@ -390,3 +390,66 @@ def test_responses_completion_is_truncated(traced: InMemorySpanExporter) -> None
 def test_responses_extractors_on_untyped_input(resp: Any, completion: Optional[str], finish_reason: Optional[str]) -> None:
     assert instrumentation._responses_completion(resp) == completion
     assert instrumentation._responses_finish_reason(resp) == finish_reason
+
+
+@pytest.mark.parametrize(
+    "prompt,expected,messages",
+    [
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_text", "text": "What is in this picture?"}]}],
+            "user: What is in this picture?",
+            [{"role": "user", "content": "What is in this picture?"}],
+            id="input_text",
+        ),
+        pytest.param(
+            [
+                {"role": "system", "content": "Be brief."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Compare"},
+                        {"type": "input_image", "image_url": "data:,"},
+                        {"type": "input_text", "text": "these."},
+                    ],
+                },
+            ],
+            "system: Be brief.\nuser: Compare these.",
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Compare these."}],
+            id="mixed_parts",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+                _message(_text("Hello!")),
+                {"role": "user", "content": [{"type": "input_text", "text": "And now?"}]},
+            ],
+            "user: Hi\nassistant: Hello!\nuser: And now?",
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "user", "content": "And now?"},
+            ],
+            id="assistant_history",
+        ),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "text", "text": "older name"}]}],
+            "user: older name",
+            [{"role": "user", "content": "older name"}],
+            id="legacy_text",
+        ),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_image", "image_url": "data:,"}]}],
+            None,
+            [{"role": "user", "content": ""}],
+            id="no_text",
+        ),
+    ],
+)
+def test_responses_list_input_is_the_prompt(
+    traced: InMemorySpanExporter, prompt: Any, expected: Optional[str], messages: List[Dict[str, Any]]
+) -> None:
+    """The prompt of a list ``input`` is read from the part types the Responses API uses."""
+    _call(_body([_message(_text("ok"))]), prompt=prompt)
+    attributes = _only_span(traced)
+    assert attributes.get("llm.prompt") == expected
+    assert json.loads(attributes["llm.openai.input"]) == messages
