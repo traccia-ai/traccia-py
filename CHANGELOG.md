@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
+- OpenAI Responses calls that pass `input` as messages with `input_text` parts record the prompt text in `llm.prompt` and `llm.openai.input`, and so do earlier assistant replies sent back as `output_text` parts. Before, only parts of type `text` were read, which the Responses API does not use, so the prompt was missing from the span
+- `redact_pii` masks US phone numbers written as `(415) 555-2671`, `415 555 2671` or `+14155552671`. Before, only `415-555-2671`, `415.555.2671` and `4155552671` were masked.
+- Guardrail detection reports Claude responses that Anthropic's safety classifiers stopped (`stop_reason: "refusal"`). Before, it looked only for `content_filter` and `content_filtered`, which the Messages API does not send, so these blocks were missing from the findings and the summary.
 
 ## [0.1.38] - 2026-12-23
 
@@ -23,7 +26,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - With no API key, `init()` no longer sends spans or metrics to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header, so prompt and completion text left the machine, the export failed after several retries, and the run printed export errors. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
 - The process no longer prints `shutdown can only be called once` at exit when metrics are enabled
 - The policy check sends an `input_tokens` estimate when `input=` is a list, the usual OpenAI Responses API form, counting messages, tool calls and tool results. Before, it sent none, so Spend Cap checked the call without its prompt size.
-- `redact_pii` masks US phone numbers written as `(415) 555-2671`, `415 555 2671` or `+14155552671`. Before, only `415-555-2671`, `415.555.2671` and `4155552671` were masked.
 - LangChain spans and metrics now use token counts from `AIMessage.usage_metadata` and streamed message chunks when result-wide usage is missing. This keeps provider-reported counts and costs accurate, including zero-token responses (#117).
 - The `gen_ai.client.operation.cost` metric recorded by the LangChain and CrewAI integrations uses the active price table, so it includes `pricing_override` like span costs do. Before, a model priced only by an override had no cost metric, and an overridden model was recorded at the old price
 - An `init()` without `prompt_api_base` (and no `TRACCIA_PROMPT_API_BASE`) clears the prompt-runtime override set by an earlier `init()` that did not start tracing, so `load_prompt()` derives the host from the new endpoint instead of sending the new API key to the old prompt host. `configure_prompts(prompt_api_base=None)` now clears the override too; leaving `prompt_api_base` out keeps it
