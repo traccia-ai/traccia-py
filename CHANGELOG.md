@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
 - Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
 - `load_prompt()` and the dataset and scorer names given to `evaluate()` are encoded in the request URL, as in the Node SDK. Before, a name with `#`, `?` or `/` asked the server for another name: `load_prompt("C# review", version=3)` requested the prompt `C` and dropped the version
 - With `max_spans_per_second` set, a span over the limit is dropped at once when the next token is more than `max_block_ms` away. Before, the thread that ended the span slept in 1 ms steps for the whole `max_block_ms` (100 ms by default) and then dropped the span anyway. A span whose token is due within `max_block_ms` now sleeps once until then instead of waking every millisecond
