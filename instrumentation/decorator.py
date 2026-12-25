@@ -318,8 +318,12 @@ def _infer_type_from_attributes(attributes: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _extract_llm_attributes(span_attrs: Dict[str, Any], bound_args: inspect.BoundArguments) -> None:
-    """Copy model, temperature, max_tokens and messages/prompt arguments into ``span_attrs``; never raises."""
+def _extract_llm_attributes(
+    span_attrs: Dict[str, Any], bound_args: inspect.BoundArguments, skip: Iterable[str] = ()
+) -> None:
+    """Copy model, temperature, max_tokens and messages/prompt arguments into ``span_attrs``; never raises.
+
+    messages and prompt hold the caller's content, so one named in ``skip`` is left out."""
     try:
         args_dict = dict(bound_args.arguments)
         
@@ -336,12 +340,12 @@ def _extract_llm_attributes(span_attrs: Dict[str, Any], bound_args: inspect.Boun
             if isinstance(max_tok, int):
                 span_attrs["llm.max_tokens"] = max_tok
         
-        if "messages" in args_dict and "llm.prompt" not in span_attrs:
+        if "messages" in args_dict and "messages" not in skip and "llm.prompt" not in span_attrs:
             messages = args_dict["messages"]
             if isinstance(messages, (list, str)):
                 prompt_str = _convert_to_otel_type(messages)
                 span_attrs["llm.prompt"] = prompt_str
-        elif "prompt" in args_dict and "llm.prompt" not in span_attrs:
+        elif "prompt" in args_dict and "prompt" not in skip and "llm.prompt" not in span_attrs:
             prompt = args_dict["prompt"]
             if isinstance(prompt, str):
                 span_attrs["llm.prompt"] = prompt[:1000]
@@ -478,7 +482,7 @@ def observe(
             span_attrs["span.type"] = inferred_type
             
             if inferred_type == "llm":
-                _extract_llm_attributes(span_attrs, bound)
+                _extract_llm_attributes(span_attrs, bound, skip_args_set)
 
             if inferred_type == "guardrail":
                 _validate_guardrail_span(span_attrs)
@@ -546,7 +550,7 @@ def observe(
             span_attrs["span.type"] = inferred_type
             
             if inferred_type == "llm":
-                _extract_llm_attributes(span_attrs, bound)
+                _extract_llm_attributes(span_attrs, bound, skip_args_set)
 
             if inferred_type == "guardrail":
                 _validate_guardrail_span(span_attrs)

@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - OpenAI Responses calls that pass `input` as messages with `input_text` parts record the prompt text in `llm.prompt` and `llm.openai.input`, and so do earlier assistant replies sent back as `output_text` parts. Before, only parts of type `text` were read, which the Responses API does not use, so the prompt was missing from the span
 - `redact_pii` masks US phone numbers written as `(415) 555-2671`, `415 555 2671` or `+14155552671`. Before, only `415-555-2671`, `415.555.2671` and `4155552671` were masked.
 - Guardrail detection reports Claude responses that Anthropic's safety classifiers stopped (`stop_reason: "refusal"`). Before, it looked only for `content_filter` and `content_filtered`, which the Messages API does not send, so these blocks were missing from the findings and the summary.
+- `@observe(as_type="llm", skip_args=["messages"])` (or `["prompt"]`) no longer records the skipped argument as `llm.prompt`. Before, only the attribute named after the argument was left out
 
 ## [0.1.38] - 2026-12-23
 
