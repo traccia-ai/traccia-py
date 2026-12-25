@@ -11,6 +11,23 @@ from opentelemetry import context as context_api
 from traccia import runtime_config
 
 
+def _with_runtime_identity(attributes: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    The span's attributes with session.id and user.id from the runtime config added.
+
+    Read at span start, so set_session_id()/set_user_id() after init() reach later spans;
+    ids the caller passed win. The caller's dict is never modified.
+    """
+    identity = {
+        key: value
+        for key, value in (("session.id", runtime_config.get_session_id()), ("user.id", runtime_config.get_user_id()))
+        if value
+    }
+    if not identity:
+        return attributes
+    return {**identity, **(attributes or {})}
+
+
 class Tracer:
     """
     Tracer wrapper that uses OpenTelemetry Tracer internally.
@@ -138,6 +155,8 @@ class Tracer:
         # Check for auto-trace conflict
         self._check_auto_trace_conflict(name, otel_parent_context)
         
+        attributes = _with_runtime_identity(attributes)
+
         # Start OTel span
         otel_span = self._otel_tracer.start_span(
             name=name,
