@@ -131,6 +131,10 @@ _RESPONSES_CLIENT_TOOL_ITEMS = frozenset(
     }
 )
 
+# Text parts of a Responses ``input`` message: the caller's text, an earlier assistant reply
+# sent back as history, and the older "text" name.
+_RESPONSES_INPUT_TEXT_PARTS = frozenset({"input_text", "output_text", "text"})
+
 # ``incomplete_details.reason`` mapped to the Chat Completions finish_reason vocabulary,
 # so ``llm.finish_reason`` means the same thing for both OpenAI APIs.
 _RESPONSES_INCOMPLETE_REASONS = {"max_output_tokens": "length", "content_filter": "content_filter"}
@@ -490,8 +494,8 @@ def patch_openai_responses() -> bool:
                         text_parts.append(content_items)
                     elif isinstance(content_items, list):
                         for c in content_items:
-                            if isinstance(c, dict) and c.get("type") == "text":
-                                text_parts.append(c.get("text", ""))
+                            if isinstance(c, dict) and c.get("type") in _RESPONSES_INPUT_TEXT_PARTS:
+                                _append_str(text_parts, c.get("text"))
                     
                     content_str = " ".join(text_parts) if text_parts else ""
                     slim.append({"role": role, "content": content_str})
