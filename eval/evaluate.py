@@ -107,9 +107,14 @@ def _normalize_inline_rows(data: Sequence[Dict[str, Any]]) -> List[Dict[str, Any
             raise EvaluateError(f"Inline data row {i}: input must be an object")
         expected = raw.get("expected", raw.get("expected_output"))
         meta = raw.get("metadata")
+        raw_id = raw.get("id")
         rows.append(
             {
-                "id": str(raw.get("id") or uuid.uuid4()),
+                "id": (
+                    str(raw_id)
+                    if raw_id is not None and raw_id != ""
+                    else str(uuid.uuid4())
+                ),
                 "input": inp,
                 "expected_output": expected,
                 "metadata": meta if isinstance(meta, dict) else None,
@@ -403,7 +408,7 @@ def _run_scorer(
             if inspect.isawaitable(raw):
                 import asyncio
 
-                raw = asyncio.get_event_loop().run_until_complete(raw)
+                raw = asyncio.run(_await(raw))  # type: ignore[arg-type]
         except Exception as exc:  # noqa: BLE001
             return {
                 "name": name,

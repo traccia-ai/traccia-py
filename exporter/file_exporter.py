@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from typing import Any, Dict, Iterable, List
 
@@ -63,16 +64,17 @@ class FileExporter:
                 # Handle reset_on_start: clear file on first export if True
                 if self.reset_on_start and self._first_export:
                     mode = "w"
-                    self._first_export = False
                 else:
                     mode = "a"
-                    if self._first_export:
-                        self._first_export = False
-                
+
                 with open(self.file_path, mode, encoding="utf-8") as f:
                     f.write(json_str)
                     f.write("\n")  # JSONL format: one JSON object per line
-            
+
+                # Only a successful write consumes the first-export state, so a
+                # swallowed failure does not silently skip the reset.
+                self._first_export = False
+
             return True
         except Exception:
             # Silently fail on file write errors to avoid breaking the application
@@ -98,8 +100,12 @@ class FileExporter:
 
         def _sanitize(value: Any, depth: int = 0) -> Any:
             # Keep payload JSON-safe and bounded.
-            if value is None or isinstance(value, (bool, int, float)):
+            if value is None or isinstance(value, (bool, int)):
                 return value
+            if isinstance(value, float):
+                # json.dumps would emit NaN/Infinity tokens, which are not valid
+                # JSON and break strict JSONL consumers. Drop non-finite values.
+                return value if math.isfinite(value) else None
             if isinstance(value, str):
                 return _truncate_str(value)
             if depth >= 6:

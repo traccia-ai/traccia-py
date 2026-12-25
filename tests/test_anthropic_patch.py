@@ -333,3 +333,25 @@ def test_async_call_in_a_forked_child_does_not_deadlock(fake_sdk, tracer, monkey
         holder.join(5)
     _, status = os.waitpid(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+
+def test_reshaped_model_is_recorded_and_priced(fake_sdk, tracer, monkeypatch):
+    """A policy reshape changes the model, so the span and the settled cost must follow it."""
+    from traccia.governance import pep
+
+    def enforce(kwargs, vendor=None, api=None):
+        kwargs["model"] = "claude-cheaper"
+        return {"effect": "reshape", "obligations": {"reserved_usd": 0.5}}
+
+    priced = []
+    monkeypatch.setattr(pep, "enforce_llm_call", enforce)
+    monkeypatch.setattr(pep, "finish_llm_call", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        anthropic_mod, "_compute_cost", lambda m, p, c: priced.append(m) or 0.02
+    )
+
+    patch_anthropic()
+    fake_sdk.Anthropic().messages.create(model="claude-x", messages=[])
+
+    assert tracer.spans[0].attributes["llm.model"] == "claude-cheaper"
+    assert priced == ["claude-cheaper"]

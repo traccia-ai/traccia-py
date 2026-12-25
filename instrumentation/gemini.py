@@ -181,6 +181,7 @@ def _populate_span(span, resp, model, t0):
         duration=duration_val,
         cost=cost_val,
     )
+    return cost_val
 
 
 def _record_exception_metric(model):
@@ -235,10 +236,16 @@ def _build_sync_wrapper(original_create):
                 from traccia.governance.pep import enforce_llm_call, finish_llm_call
 
                 decision = enforce_llm_call(kwargs, vendor=attributes.get("llm.vendor"))
+                # A reshape may have swapped the model; report and price the one we called.
+                reshaped_model = kwargs.get("model")
+                if isinstance(reshaped_model, str) and reshaped_model:
+                    model = reshaped_model
+                    span.set_attribute("llm.model", model)
                 resp = original_create(self, *args, **kwargs)
+                cost = None
                 if not streaming:
-                    _populate_span(span, resp, model, t0)
-                finish_llm_call(decision)
+                    cost = _populate_span(span, resp, model, t0)
+                finish_llm_call(decision, actual_usd=cost)
                 return resp
             except Exception as exc:
                 try:
@@ -297,10 +304,16 @@ def _build_async_wrapper(original_create):
                 decision, target = await enforce_llm_call_off_loop(
                     kwargs, vendor=attributes.get("llm.vendor")
                 )
+                # A reshape may have swapped the model; report and price the one we called.
+                reshaped_model = kwargs.get("model")
+                if isinstance(reshaped_model, str) and reshaped_model:
+                    model = reshaped_model
+                    span.set_attribute("llm.model", model)
                 resp = await original_create(self, *args, **kwargs)
+                cost = None
                 if not streaming:
-                    _populate_span(span, resp, model, t0)
-                finish_llm_call_in_background(decision, target=target)
+                    cost = _populate_span(span, resp, model, t0)
+                finish_llm_call_in_background(decision, target=target, actual_usd=cost)
                 return resp
             except BaseException as exc:
                 # BaseException too: a cancelled call (asyncio.CancelledError, a wait_for()

@@ -276,14 +276,15 @@ def test_background_refresh_stays_on_the_backend_it_was_started_for(backends):
 
 
 def _failed_init(**kwargs) -> None:
-    """An init() that applies the prompt settings and then raises, so tracing never starts.
+    """A start that applies the prompt settings and then raises, so tracing never starts.
 
-    The next init() then runs in full instead of returning the running provider.
+    The next init() then runs in full instead of returning the running provider. This
+    calls start_tracing() because init() rejects use_otlp=False with no exporter before
+    any setting is applied.
     """
     with pytest.raises(ConfigError):
-        traccia.init(
-            agent_id="agent-1", auto_start_trace=False, enable_patching=False,
-            use_otlp=False, **kwargs,
+        traccia.start_tracing(
+            agent_id="agent-1", enable_patching=False, use_otlp=False, **kwargs,
         )
 
 

@@ -9,7 +9,11 @@ from traccia.governance.schema import REDACTION_APPLIED
 from traccia.tracer.provider import SpanProcessor
 
 _EMAIL = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
-_PHONE = re.compile(r"\b\d{3}[-.]?\d{3}[-.]?\d{4}\b")
+# US phone: optional +1 or 1 prefix, area code with or without parentheses, separated by "-",
+# "." or a space. An unseparated prefix needs its "+", so other 11-digit numbers are left alone.
+_PHONE = re.compile(
+    r"(?<!\w)(?:\+1[-. ]?|1[-. ])?(?:\(\d{3}\) ?|\d{3}[-. ]?)\d{3}[-. ]?\d{4}\b"
+)
 _SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 # Best-effort PHI-oriented patterns (not medical NER — document limits in docs)
 _MRN = re.compile(r"\b(?:MRN|mrn)[:\s#=-]*([A-Za-z0-9-]{4,})\b")

@@ -93,22 +93,18 @@ class AgentEnrichmentProcessor(SpanProcessor):
             or runtime_config.get_agent_id()
             or self.default_agent_id
         )
+        # If not found in attributes/runtime_config/init default, and only one agent exists in catalog, use it
+        if not agent_id and self.single_agent_id:
+            agent_id = self.single_agent_id
         # Try using tracer instrumentation scope as a fallback id
         if not agent_id and getattr(span, "tracer", None) is not None:
             agent_id = getattr(span.tracer, "instrumentation_scope", None)
-        # If not found in attributes/env/scope, and only one agent exists in catalog, use it
-        if not agent_id and self.single_agent_id:
-            agent_id = self.single_agent_id
         # If still missing, skip enrichment
         if not agent_id:
             return
 
-        # Look up static metadata
+        # Look up static metadata only for the matching catalog entry
         meta = self.catalog.get(agent_id, {})
-        # If the resolved id is not in catalog but we have a single agent defined, use that entry
-        if not meta and self.single_agent_id:
-            agent_id = self.single_agent_id
-            meta = self.catalog.get(agent_id, {})
 
         def set_if_missing(key: str, value: Any) -> None:
             if value is None:
