@@ -70,12 +70,7 @@ class GuardrailDetectorProcessor(SpanProcessor):
             if not trace_id:
                 return
 
-            findings = detect_all(
-                attrs,
-                trace_id=trace_id,
-                span_id=span_id,
-                heuristics_enabled=self._heuristics_enabled,
-            )
+            findings = self._accumulate(attrs, trace_id, span_id)
 
             # Write per-span findings as attributes (flows through OTel export)
             if findings:
@@ -87,16 +82,6 @@ class GuardrailDetectorProcessor(SpanProcessor):
                     )
                 except Exception:
                     pass
-
-            # Accumulate into trace-scoped state
-            with self._lock:
-                state = self._traces.get(trace_id)
-                if state is None:
-                    state = _TraceState()
-                    self._traces[trace_id] = state
-                state.span_attrs.append(attrs)
-                state.span_ids.append(span_id)
-                state.findings.extend(findings)
 
             # If this is the root span, compute and write the aggregated summary
             is_root = getattr(span, "parent_span_id", "not_none") is None
@@ -110,6 +95,33 @@ class GuardrailDetectorProcessor(SpanProcessor):
                 exc,
             )
             _logger.debug("GuardrailDetectorProcessor.on_end traceback", exc_info=True)
+
+    def observe_model_call(self, attrs: Dict[str, Any], trace_id: Any, span_id: Any) -> None:
+        """Count a model call that has no span of its own towards the run of *trace_id*.
+
+        *attrs* are the attributes the call's span would have had; *span_id* is the span
+        the call was made in. Used for calls the Traccia gateway records instead of the SDK.
+        """
+        if trace_id:
+            self._accumulate(dict(attrs), trace_id, span_id)
+
+    def _accumulate(self, attrs: Dict[str, Any], trace_id: Any, span_id: Any) -> List[GuardrailFinding]:
+        """Detect guardrails in *attrs* and add them to the trace's state; return the findings."""
+        findings = detect_all(
+            attrs,
+            trace_id=trace_id,
+            span_id=span_id,
+            heuristics_enabled=self._heuristics_enabled,
+        )
+        with self._lock:
+            state = self._traces.get(trace_id)
+            if state is None:
+                state = _TraceState()
+                self._traces[trace_id] = state
+            state.span_attrs.append(attrs)
+            state.span_ids.append(span_id)
+            state.findings.extend(findings)
+        return findings
 
     def _write_summary(self, span: Any, trace_id: str) -> None:
         """Compute the full guardrail summary and write it onto the root span."""

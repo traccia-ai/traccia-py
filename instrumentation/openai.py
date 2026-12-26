@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from typing import Any, Dict, Optional, Callable
+from traccia.instrumentation import gateway
 from traccia.tracer.span import SpanStatus
 
 _patched = False
@@ -292,6 +293,17 @@ def patch_openai() -> bool:
             attributes["llm.prompt"] = prompt_text
         return model, attributes
 
+    def _chat_reply_attributes(resp) -> Dict[str, Any]:
+        """The finish reason and completion text a chat span records from *resp*."""
+        attributes: Dict[str, Any] = {}
+        finish_reason = _safe_get(resp, "choices.0.finish_reason")
+        if finish_reason:
+            attributes["llm.finish_reason"] = finish_reason
+        completion = _safe_get(resp, "choices.0.message.content")
+        if completion:
+            attributes["llm.completion"] = completion
+        return attributes
+
     def _record_chat_response(span, resp, model, t0) -> Optional[float]:
         """Set the response attributes and metrics on *span*; return the call's cost."""
         # capture model from response if not already set
@@ -315,12 +327,8 @@ def patch_openai() -> bool:
                 span.set_attribute("llm.usage.prompt_source", "provider_usage")
             if "llm.usage.completion_tokens" in span.attributes:
                 span.set_attribute("llm.usage.completion_source", "provider_usage")
-        finish_reason = _safe_get(resp, "choices.0.finish_reason")
-        if finish_reason:
-            span.set_attribute("llm.finish_reason", finish_reason)
-        completion = _safe_get(resp, "choices.0.message.content")
-        if completion:
-            span.set_attribute("llm.completion", completion)
+        for key, value in _chat_reply_attributes(resp).items():
+            span.set_attribute(key, value)
 
         # Record metrics
         duration_val = time.perf_counter() - t0
@@ -343,6 +351,10 @@ def patch_openai() -> bool:
             return create_fn
 
         def wrapped_create(*args, **kwargs):
+            if args and gateway.is_gateway_call(args[0]):  # the gateway records and checks it
+                return gateway.send(
+                    args[0], create_fn, args, kwargs, lambda: _chat_attributes(args, kwargs)[1], _chat_reply_attributes
+                )
             tracer = _get_tracer("openai")
             model, attributes = _chat_attributes(args, kwargs)
             t0 = time.perf_counter()
@@ -375,6 +387,10 @@ def patch_openai() -> bool:
             return create_fn
 
         async def wrapped_create(*args, **kwargs):
+            if args and gateway.is_gateway_call(args[0]):  # the gateway records and checks it
+                return await gateway.send_async(
+                    args[0], create_fn, args, kwargs, lambda: _chat_attributes(args, kwargs)[1], _chat_reply_attributes
+                )
             tracer = _get_tracer("openai")
             model, attributes = _chat_attributes(args, kwargs)
             t0 = time.perf_counter()
