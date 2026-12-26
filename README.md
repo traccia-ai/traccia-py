@@ -202,7 +202,7 @@ For an agent you can't change, such as a closed-source tool or an n8n workflow, 
 | Loop Cap, tool guards (Refund Guard, High-Risk Tool, ...), Prompt Pin and the other SDK-only policies | Yes | No |
 | What the trace shows | The whole run: tools, nested steps, every call | One span per model call |
 
-Use one or the other for a given call, not both. Guides for [LiteLLM](https://traccia.ai/docs/platform/gateway/litellm/), the [Vercel AI SDK](https://traccia.ai/docs/platform/gateway/vercel-ai-sdk/), [n8n](https://traccia.ai/docs/platform/gateway/n8n/) and more are in the Gateway docs.
+Use one or the other for a given call, not both. If the SDK is installed and an OpenAI chat or Anthropic messages client points at the Gateway anyway, the SDK leaves those calls to the Gateway: one span and one policy check per call, with the Gateway's span placed in your trace. Only the Gateway's policies then apply to those calls, so SDK-only policies such as Prompt Pin do not. For a self-hosted Gateway, set `init(gateway_url=...)` or `TRACCIA_GATEWAY_URL`. Guides for [LiteLLM](https://traccia.ai/docs/platform/gateway/litellm/), the [Vercel AI SDK](https://traccia.ai/docs/platform/gateway/vercel-ai-sdk/), [n8n](https://traccia.ai/docs/platform/gateway/n8n/) and more are in the Gateway docs.
 
 ## Works with
 

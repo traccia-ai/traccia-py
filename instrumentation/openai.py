@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from typing import Any, Dict, Optional, Callable
+from traccia.instrumentation import gateway
 from traccia.tracer.span import SpanStatus
 
 _patched = False
@@ -343,6 +344,9 @@ def patch_openai() -> bool:
             return create_fn
 
         def wrapped_create(*args, **kwargs):
+            if args and gateway.is_gateway_call(args[0]):  # the gateway records and checks it
+                kwargs["extra_headers"] = gateway.gateway_headers(args[0], kwargs.get("extra_headers"))
+                return create_fn(*args, **kwargs)
             tracer = _get_tracer("openai")
             model, attributes = _chat_attributes(args, kwargs)
             t0 = time.perf_counter()
@@ -375,6 +379,9 @@ def patch_openai() -> bool:
             return create_fn
 
         async def wrapped_create(*args, **kwargs):
+            if args and gateway.is_gateway_call(args[0]):  # the gateway records and checks it
+                kwargs["extra_headers"] = gateway.gateway_headers(args[0], kwargs.get("extra_headers"))
+                return await create_fn(*args, **kwargs)
             tracer = _get_tracer("openai")
             model, attributes = _chat_attributes(args, kwargs)
             t0 = time.perf_counter()
