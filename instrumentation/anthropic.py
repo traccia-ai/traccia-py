@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Any, Dict, Optional
+from traccia.instrumentation import gateway
 from traccia.tracer.span import SpanStatus
 
 _patched = False
@@ -179,6 +180,9 @@ def _span_attributes(model) -> Dict[str, Any]:
 
 def _wrap_sync(create_fn):
     def wrapped_create(self, *args, **kwargs):
+        if gateway.is_gateway_call(self):  # the gateway records and checks it
+            kwargs["extra_headers"] = gateway.gateway_headers(self, kwargs.get("extra_headers"))
+            return create_fn(self, *args, **kwargs)
         model = kwargs.get("model")
         t0 = time.perf_counter()
         with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(model)) as span:
@@ -205,6 +209,9 @@ def _wrap_sync(create_fn):
 
 def _wrap_async(create_fn):
     async def wrapped_create(self, *args, **kwargs):
+        if gateway.is_gateway_call(self):  # the gateway records and checks it
+            kwargs["extra_headers"] = gateway.gateway_headers(self, kwargs.get("extra_headers"))
+            return await create_fn(self, *args, **kwargs)
         model = kwargs.get("model")
         t0 = time.perf_counter()
         with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(model)) as span:
