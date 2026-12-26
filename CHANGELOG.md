@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - OpenAI and Groq chat spans record messages passed as SDK objects, such as `resp.choices[0].message` appended to the history in a tool-calling loop. Before, `llm.prompt` and the recorded messages left those turns out, and an OpenAI call whose dict messages had no content (or that had none) raised `AttributeError` before the request was sent
 - OpenAI chat calls given `messages` as a generator send those messages. Before, tracing read the generator first and the request went out with an empty list
 - `@observe(as_type="llm", skip_args=["messages"])` (or `["prompt"]`) no longer records the skipped argument as `llm.prompt`. Before, only the attribute named after the argument was left out
+- Estimated token counts treat text that spells a tokenizer special token, such as `<|endoftext|>`, as ordinary text. Before, tiktoken raised on it and the estimate fell back to counting words, so the tokens and cost of a prompt or completion that mentions one came out too low
 
 ## [0.1.38] - 2026-12-23
 
