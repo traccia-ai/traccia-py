@@ -53,6 +53,12 @@ def _encoding_for_model(model: Optional[str]):
     return None
 
 
+def _encoded_length(encoding: Any, text: str) -> int:
+    """Tokens in *text*. By default tiktoken raises on text that spells a special token, such as
+    "<|endoftext|>"; in a prompt or completion that is ordinary text."""
+    return len(encoding.encode(text, disallowed_special=()))
+
+
 def _count_with_tiktoken(text: str, model: Optional[str]) -> Optional[int]:
     if tiktoken is None or not text:
         return None
@@ -60,7 +66,7 @@ def _count_with_tiktoken(text: str, model: Optional[str]) -> Optional[int]:
     if encoding is None:
         return None
     try:
-        return len(encoding.encode(text))
+        return _encoded_length(encoding, text)
     except Exception:
         return None
 
@@ -145,11 +151,11 @@ def estimate_openai_chat_prompt_tokens_with_source(
         content = msg.get("content") or ""
         if not isinstance(content, str):
             content = str(content)
-        total += len(encoding.encode(str(role)))
-        total += len(encoding.encode(content))
+        total += _encoded_length(encoding, str(role))
+        total += _encoded_length(encoding, content)
         if name:
             total += tokens_per_name
-            total += len(encoding.encode(str(name)))
+            total += _encoded_length(encoding, str(name))
     total += tokens_for_reply
     return total, "estimated.tiktoken_chat"
 
