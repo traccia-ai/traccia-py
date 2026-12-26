@@ -25,6 +25,25 @@ def _import_openai_agents():
         ) from e
 
 
+def _import_claude_mem():
+    from traccia.integrations import claude_mem
+    return claude_mem
+
+
+_LAZY_CLAUDE_MEM_EXPORTS = frozenset(
+    {"ClaudeMemClient", "ClaudeMemConfig", "ClaudeMemMemory", "ClaudeMemError", "claude_mem"}
+)
+
+
+def __getattr__(name: str):
+    if name in _LAZY_CLAUDE_MEM_EXPORTS:
+        mod = _import_claude_mem()
+        if name == "claude_mem":
+            return mod
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # Make available if imported
 try:
     from traccia.integrations.langchain import TracciaCallbackHandler
