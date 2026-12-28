@@ -380,7 +380,7 @@ def _load_dotenv_if_present() -> None:
         # Pass dotenv_path explicitly so python-dotenv looks in the process CWD,
         # not from the location of cli.py (which is inside the SDK package tree).
         _dotenv_path = os.path.join(os.getcwd(), ".env")
-        load_dotenv(dotenv_path=_dotenv_path, override=False)
+        load_dotenv(dotenv_path=_dotenv_path, override=False, encoding="utf-8-sig")
         return
     except ImportError:
         pass
@@ -389,7 +389,7 @@ def _load_dotenv_if_present() -> None:
     if not os.path.exists(env_path):
         return
     try:
-        with open(env_path, encoding="utf-8") as fh:
+        with open(env_path, encoding="utf-8-sig") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:

@@ -412,7 +412,7 @@ def load_dotenv(path: str = ".env") -> None:
     if not os.path.exists(path):
         return
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -469,19 +469,20 @@ def load_toml_config(path: str) -> Dict[str, Any]:
         # Try to import tomli for Python 3.11+, fall back to toml
         try:
             import tomli as toml_lib
-            with open(path, "rb") as f:
-                data = toml_lib.load(f)
         except ImportError:
             try:
                 import toml as toml_lib  # type: ignore
-                with open(path, "r", encoding="utf-8") as f:
-                    data = toml_lib.load(f)
             except ImportError:
                 raise ConfigError(
                     "No TOML library available. Install tomli or toml: pip install tomli"
                 )
         
-        return data
+        # utf-8-sig: Windows PowerShell 5.1 writes UTF-8 with a BOM, which neither library accepts
+        # tomli gets the line endings as written, so it still rejects a bare CR. The toml library
+        # needs them translated: it drops a multi-line string with CRLF endings.
+        newline = "" if toml_lib.__name__ == "tomli" else None
+        with open(path, "r", encoding="utf-8-sig", newline=newline) as f:
+            return toml_lib.loads(f.read())
     
     except Exception as e:
         if isinstance(e, ConfigError):
