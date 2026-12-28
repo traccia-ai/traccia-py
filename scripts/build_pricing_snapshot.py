@@ -60,11 +60,12 @@ def _get(url: str, accept: str | None = None) -> bytes:
 
 def resolve_ref(ref: str) -> str:
     """Turn a branch or tag of the LiteLLM repo into the full commit SHA it points at."""
-    if _SHA.match(ref):
+    ref = ref.strip()
+    if _SHA.fullmatch(ref):
         return ref
     sha = _get(f"https://api.github.com/repos/{LITELLM_REPO}/commits/{ref}", accept="application/vnd.github.sha")
     sha = sha.decode().strip()
-    if not _SHA.match(sha):
+    if not _SHA.fullmatch(sha):
         raise SystemExit(f"Could not resolve LiteLLM ref {ref!r} to a commit SHA")
     return sha
 
@@ -88,12 +89,12 @@ def summarize(models: dict, previous: dict, source_url: str, kept: list) -> str:
     for name in sorted(set(models) & set(previous)):
         old_rates, new_rates = cost_fields(previous[name]), cost_fields(models[name])
         for field in sorted(set(old_rates) | set(new_rates)):
-            old, new = old_rates.get(field), new_rates.get(field)
+            old, new = old_rates.get(field, 0.0), new_rates.get(field, 0.0)
             if old == new:
                 continue
             changed.append(name)
             # A price going to or from zero is always worth a look.
-            if old is not None and new is not None and (not old or not new or abs(new - old) / old > BIG_CHANGE):
+            if not old or not new or abs(new - old) / old > BIG_CHANGE:
                 big.append(f"| `{name}` | {field} | {old} | {new} |")
     lines = [
         f"Source: {source_url}",
