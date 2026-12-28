@@ -115,6 +115,27 @@ def _settle_in_background(target):
     return settle
 
 
+def _completion_text(resp: Any) -> Optional[str]:
+    """Join the text blocks of an Anthropic Messages reply, or None when it has none.
+
+    Tool-use and thinking blocks are not reply text. Content may be SDK block
+    objects or dicts.
+    """
+    content = _safe_get(resp, "content")
+    if isinstance(content, str):
+        return content or None
+    if not isinstance(content, (list, tuple)):
+        return None
+    parts = []
+    for block in content:
+        if _safe_get(block, "type") not in (None, "text"):
+            continue
+        text = _safe_get(block, "text")
+        if isinstance(text, str) and text:
+            parts.append(text)
+    return "".join(parts) or None
+
+
 def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> None:
     # The SDK returns a typed Message whose Usage is not subscriptable; read both
     # typed and dict responses through _safe_get.
@@ -138,6 +159,9 @@ def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> Non
     stop_reason = _safe_get(resp, "stop_reason")
     if stop_reason:
         span.set_attribute("llm.stop_reason", stop_reason)
+    completion = _completion_text(resp)
+    if completion:
+        span.set_attribute("llm.completion", completion[:4096])
 
     # Record metrics
     duration_val = time.perf_counter() - t0

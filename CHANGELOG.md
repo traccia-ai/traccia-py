@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- Anthropic Messages spans record the reply text as `llm.completion`, joining the reply's text blocks and leaving out tool-use and thinking blocks, as OpenAI, Groq and Gemini spans already do. Before, Claude calls recorded usage and `llm.stop_reason` but no reply, so guardrail checks that read `llm.completion` and completion token estimates saw no output
 - `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
 - Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
 - `load_prompt()` and the dataset and scorer names given to `evaluate()` are encoded in the request URL, as in the Node SDK. Before, a name with `#`, `?` or `/` asked the server for another name: `load_prompt("C# review", version=3)` requested the prompt `C` and dropped the version
