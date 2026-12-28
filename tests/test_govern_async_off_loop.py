@@ -160,7 +160,8 @@ def test_govern_async_cancelling_leader_does_not_cancel_followers():
     asyncio.run(main())
 
 
-def test_govern_async_rechecks_and_blocks_when_agent_changes_during_pending_check():
+@pytest.mark.parametrize("direct", [False, True])
+def test_govern_async_rechecks_and_blocks_when_agent_changes_during_pending_check(direct):
     client_config.set_client_config("key-a", "https://api.traccia.ai/v1/traces")
     runtime_config.set_agent_id("agent-a")
     started = threading.Event()
@@ -176,10 +177,14 @@ def test_govern_async_rechecks_and_blocks_when_agent_changes_during_pending_chec
             return _ok_response("hard_block")
         raise AssertionError(f"unexpected url: {url}")
 
-    @govern_module.govern(name="run")
     async def run():
         ran.append(runtime_config.get_agent_id())
         return "ok"
+
+    if direct:
+        run = govern_module.govern(run, policy_fail_mode="open", name="run")
+    else:
+        run = govern_module.govern(name="run")(run)
 
     async def main():
         with patch.object(policy_module._http_session, "get", side_effect=fake_get):

@@ -44,24 +44,28 @@ def configure_governance(
         except Exception:
             pass
 
-    if status_check_endpoint is not None:
-        gov_config.status_check_endpoint = status_check_endpoint
-    elif gov_section.get("status_check_endpoint"):
-        gov_config.status_check_endpoint = gov_section["status_check_endpoint"]
+    from traccia.governance import fail_mode
 
-    if post_block_endpoint is not None:
-        gov_config.post_block_endpoint = post_block_endpoint
-    elif gov_section.get("post_block_endpoint"):
-        gov_config.post_block_endpoint = gov_section["post_block_endpoint"]
+    # Reject an invalid override before changing endpoints or forgetting the last answer.
+    mode = policy_fail_mode if policy_fail_mode is not None else gov_section.get("policy_fail_mode")
+    validated_mode = fail_mode.validate_mode(mode)
 
     ttl = status_cache_ttl_seconds
     if ttl is None:
         ttl = gov_section.get("status_cache_ttl_seconds")
-    if ttl is not None:
-        gov_config.status_cache_ttl_seconds = int(ttl)
+    converted_ttl = int(ttl) if ttl is not None else None
 
-    from traccia.governance import fail_mode
+    if status_check_endpoint is None:
+        status_check_endpoint = gov_section.get("status_check_endpoint") or None
+    if post_block_endpoint is None:
+        post_block_endpoint = gov_section.get("post_block_endpoint") or None
+
+    if status_check_endpoint is not None:
+        gov_config.status_check_endpoint = status_check_endpoint
+    if post_block_endpoint is not None:
+        gov_config.post_block_endpoint = post_block_endpoint
+    if converted_ttl is not None:
+        gov_config.status_cache_ttl_seconds = converted_ttl
 
     fail_mode.reset()  # a new init starts without a remembered setting
-    mode = policy_fail_mode if policy_fail_mode is not None else gov_section.get("policy_fail_mode")
-    gov_config.policy_fail_mode = fail_mode.validate_mode(mode)
+    gov_config.policy_fail_mode = validated_mode
