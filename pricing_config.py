@@ -220,6 +220,8 @@ def snapshot_age_days(generated_at: str) -> Optional[float]:
         # Handle both "Z" suffix and "+00:00"
         ts_str = generated_at.replace("Z", "+00:00")
         ts = datetime.fromisoformat(ts_str)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
         delta = now - ts
         return delta.total_seconds() / 86_400.0

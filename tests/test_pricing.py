@@ -176,6 +176,11 @@ class TestSnapshotAge:
         assert age is not None
         assert age > 44
 
+    def test_naive_timestamp_is_treated_as_utc(self):
+        from traccia.pricing_config import snapshot_age_days
+        ts = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%S")
+        assert snapshot_age_days(ts) == pytest.approx(45, abs=0.1)
+
     def test_unknown_returns_none(self):
         from traccia.pricing_config import snapshot_age_days
         assert snapshot_age_days("unknown") is None
