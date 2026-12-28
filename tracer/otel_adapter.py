@@ -243,7 +243,7 @@ class TracciaSpanAdapter:
         event_dict = {
             "name": name,
             "attributes": dict(attributes) if attributes else {},
-            "timestamp_ns": timestamp_ns or time.time_ns(),
+            "timestamp_ns": timestamp_ns if timestamp_ns is not None else time.time_ns(),
         }
         self.events.append(event_dict)
         
@@ -556,7 +556,7 @@ class TracciaTracerProviderAdapter:
     def force_flush(self, timeout: Optional[float] = None) -> None:
         """Force flush all processors."""
         # Flush OTel provider
-        self._otel_provider.force_flush(timeout_millis=int(timeout * 1000) if timeout else 30000)
+        self._otel_provider.force_flush(timeout_millis=int(timeout * 1000) if timeout is not None else 30000)
         
         # Flush Traccia processors
         for processor in list(self._span_processors):
