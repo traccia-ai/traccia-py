@@ -29,8 +29,12 @@ def json_safe(value: Any, depth: int = 0) -> Any:
     if isinstance(value, dict):
         return {
             (
-                None
-                if isinstance(k, float) and not math.isfinite(k)
+                "NaN"
+                if isinstance(k, float) and math.isnan(k)
+                else "-Infinity"
+                if isinstance(k, float) and k < 0 and math.isinf(k)
+                else "Infinity"
+                if isinstance(k, float) and math.isinf(k)
                 else k
                 if k is None or isinstance(k, (str, int, float))
                 else f"<{type(k).__name__}>"
