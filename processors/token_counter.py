@@ -72,21 +72,47 @@ def _count_with_tiktoken(text: str, model: Optional[str]) -> Optional[int]:
         return None
 
 
-# Chinese and Japanese are written without spaces, so each Chinese character or kana counts by
-# itself; any other run without whitespace is one word.
-_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
-_HEURISTIC_TOKEN = re.compile(f"[{_CJK}]|[^\\s{_CJK}]+")
+# Approximate characters per 100 tokens from the Claude samples in traccia-py#154.
+# Count across words before rounding so short words do not each incur a round-up.
+_SCRIPT_RATIOS = {
+    "thai": ("\u0e00-\u0e7f", 110),
+    "lao": ("\u0e80-\u0eff", 70),
+    "khmer": ("\u1780-\u17ff", 90),
+    "myanmar": ("\u1000-\u109f", 90),
+    "hangul": ("\uac00-\ud7a3", 75),
+    "devanagari": ("\u0900-\u097f", 115),
+}
+_CJK = (
+    "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
+    "\U00020000-\U0002fa1f\U00030000-\U000323af"
+)
+_SCRIPT_CHARS = "".join(chars for chars, _ in _SCRIPT_RATIOS.values())
+_HEURISTIC_TOKEN = re.compile(
+    "|".join(f"(?P<{name}>[{chars}]+)" for name, (chars, _) in _SCRIPT_RATIOS.items())
+    + rf"|[{_CJK}]|[^\s{_CJK}{_SCRIPT_CHARS}]+"
+)
 
 
 def _heuristic_count(text: str) -> int:
-    """A rough token count for text without a known tokenizer."""
-    return sum(1 for _ in _HEURISTIC_TOKEN.finditer(text))
+    """Count ordinary words, individual CJK characters and script-specific estimates."""
+    count = 0
+    lengths: dict[str, int] = {}
+    for match in _HEURISTIC_TOKEN.finditer(text):
+        script = match.lastgroup
+        if script is None:
+            count += 1
+        else:
+            lengths[script] = lengths.get(script, 0) + match.end() - match.start()
+    for script, length in lengths.items():
+        ratio = _SCRIPT_RATIOS[script][1]
+        count += (100 * length + ratio - 1) // ratio
+    return count
 
 
 def estimate_tokens_from_text(text: str, model: Optional[str] = None) -> int:
     """
     Estimate tokens. Prefer model-accurate count via tiktoken when available,
-    otherwise fall back to a rough count of words and Chinese or Japanese characters.
+    otherwise fall back to a rough estimate based on words and script-specific character counts.
     """
     if not text:
         return 0
@@ -135,7 +161,7 @@ def estimate_openai_chat_prompt_tokens_with_source(
     if not isinstance(messages, (list, tuple)) or not messages:
         return None
     if tiktoken is None:
-        # Heuristic fallback: count whitespace tokens across role/content.
+        # Use the same script-aware estimate for chat roles and content.
         parts = []
         for msg in list(messages)[:50]:
             if not isinstance(msg, dict):

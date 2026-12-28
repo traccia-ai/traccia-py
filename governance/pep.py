@@ -693,8 +693,8 @@ def _estimate_tokens(kwargs: Dict[str, Any]) -> Optional[int]:
             count, source = estimate_tokens_from_text_with_source(blob)
             if source == "estimated.tiktoken":
                 return int(count) + image_tokens
-            # Without tiktoken the counter splits on whitespace, which counts code, JSON or
-            # unspaced text as a handful of tokens; never estimate below characters / 4.
+            # The script-aware estimate can still undercount code or compact JSON.
+            # Keep the character-based floor for these inputs.
             return max(int(count), rough) + image_tokens
         except Exception:
             pass
