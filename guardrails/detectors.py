@@ -44,6 +44,23 @@ from traccia.guardrails.schema import (
 # ---------------------------------------------------------------------------
 
 
+def _coerce_triggered(value: Any) -> Optional[bool]:
+    """Normalize an OTel triggered attribute to a bool (or None).
+
+    Attributes imported from OTLP JSON or baggage can carry the flag as a
+    string primitive, where bool("false") / bool("0") would wrongly be True.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("false", "0", "no", "off", ""):
+            return False
+        if normalized in ("true", "1", "yes", "on"):
+            return True
+    return bool(value)
+
+
 def detect_explicit(
     attrs: Dict[str, Any],
     trace_id: Optional[str] = None,
@@ -53,12 +70,10 @@ def detect_explicit(
     findings: List[GuardrailFinding] = []
 
     # OpenAI Agents SDK guardrail spans
-    agent_span_type = attrs.get(ATTR_AGENT_SPAN_TYPE)
+    agent_span_type = str(attrs.get(ATTR_AGENT_SPAN_TYPE) or "").lower()
     if agent_span_type == "guardrail":
         name = attrs.get(ATTR_AGENT_GUARDRAIL_NAME) or attrs.get(ATTR_GUARDRAIL_NAME) or "unnamed_guardrail"
-        triggered = attrs.get(ATTR_AGENT_GUARDRAIL_TRIGGERED)
-        if triggered is not None:
-            triggered = bool(triggered)
+        triggered = _coerce_triggered(attrs.get(ATTR_AGENT_GUARDRAIL_TRIGGERED))
         category_raw = attrs.get(ATTR_GUARDRAIL_CATEGORY, "unknown")
         try:
             category = GuardrailCategory(category_raw)
@@ -82,12 +97,10 @@ def detect_explicit(
         ))
 
     # Manual observe(as_type="guardrail") spans
-    span_type = attrs.get(ATTR_SPAN_TYPE)
+    span_type = str(attrs.get(ATTR_SPAN_TYPE) or "").lower()
     if span_type == "guardrail" and agent_span_type != "guardrail":
         name = attrs.get(ATTR_GUARDRAIL_NAME) or "unnamed_guardrail"
-        triggered = attrs.get(ATTR_GUARDRAIL_TRIGGERED)
-        if triggered is not None:
-            triggered = bool(triggered)
+        triggered = _coerce_triggered(attrs.get(ATTR_GUARDRAIL_TRIGGERED))
 
         category_raw = attrs.get(ATTR_GUARDRAIL_CATEGORY, "unknown")
         try:
@@ -151,7 +164,7 @@ def _anthropic_vendor(attrs: Dict[str, Any]) -> bool:
 
 def _looks_like_llm_span(attrs: Dict[str, Any]) -> bool:
     """True if span has LLM call signals (not a random error-only span)."""
-    if attrs.get(ATTR_SPAN_TYPE) == "llm":
+    if str(attrs.get(ATTR_SPAN_TYPE) or attrs.get(ATTR_AGENT_SPAN_TYPE) or "").lower() == "llm":
         return True
     return any(
         attrs.get(k) is not None
@@ -365,7 +378,7 @@ def detect_heuristic(
     findings: List[GuardrailFinding] = []
 
     # Heuristic: error with denial-like message on a tool span
-    span_type = attrs.get(ATTR_SPAN_TYPE) or attrs.get(ATTR_AGENT_SPAN_TYPE, "")
+    span_type = str(attrs.get(ATTR_SPAN_TYPE) or attrs.get(ATTR_AGENT_SPAN_TYPE, "") or "").lower()
     error_type = str(attrs.get(ATTR_ERROR_TYPE, ""))
     error_msg = str(attrs.get(ATTR_ERROR_MESSAGE, "")).lower()
 

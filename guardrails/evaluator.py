@@ -73,7 +73,7 @@ class _Capabilities:
             self.produces_user_text = True
             self._evidence["produces_user_text"].append(sid)
 
-        span_type = attrs.get(ATTR_SPAN_TYPE) or attrs.get(ATTR_AGENT_SPAN_TYPE, "")
+        span_type = str(attrs.get(ATTR_SPAN_TYPE) or attrs.get(ATTR_AGENT_SPAN_TYPE, "") or "").lower()
         if span_type in ("tool", "function") or attrs.get(ATTR_AGENT_TOOL_NAME):
             self.uses_tools = True
             self._evidence["uses_tools"].append(sid)
