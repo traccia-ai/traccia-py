@@ -1817,3 +1817,104 @@ def test_reshape_never_changes_the_callers_params(client, api, server, governed)
     # Each call is checked as written, and sends the reshaped request.
     assert [c["context"]["model"] for c in server.checks] == [MODEL, MODEL]
     assert [(r["model"], r["max_tokens"]) for r in api.requests] == [("llama-3.1-8b-instant", 10)] * 2
+
+
+# -- issue #153: CJK and word-based output token estimates ------------------------
+
+
+def test_cjk_stream_stopped_early_counts_one_token_per_character(client, api, tracer, server, governed, pricing):
+    pricing()
+    text = "今天天气很好我想去公园散步"  # 13 Chinese characters
+    api.chunks = [
+        chunk({"role": "assistant", "content": ""}, x_groq={"id": "req_1"}),
+        chunk({"content": text[:6]}),
+        chunk({"content": text[6:]}),
+        chunk({}, "stop", x_groq={"id": "req_1", "usage": USAGE}),
+    ]
+    stop_after(create(client, stream=True), 3)
+    [settle] = server.settles
+    assert settle_fields(settle) == estimated(13)
+    a = processed(tracer.spans[0])
+    assert_span_records_the_estimate(a, PROMPT_ESTIMATE, 13)
+    assert a["llm.cost.usd"] == pytest.approx(settle["actual_usd"])
+
+
+def test_japanese_response_without_usage_counts_each_character(client, api, tracer, server, governed):
+    text = "今日はいい天気"  # 7 Japanese characters
+    api.completion = {
+        **COMPLETION,
+        "usage": None,
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+    }
+    create(client)
+    assert settle_fields(server.settles[0]) == estimated(7)
+    assert_span_records_the_estimate(tracer.spans[0].attributes, PROMPT_ESTIMATE, 7)
+
+
+@pytest.mark.parametrize(
+    "chunks, expected_tokens",
+    [
+        (["今天天气很好我想去公园散步"], 13),
+        (list("今天天气很好我想去公园散步"), 13),
+        (["用 Python 写代码"], 5),
+        (["用 Py", "thon 写", "代", "码"], 5),
+        (["a b c d e f"], 6),
+        (["a ", "b c", " d ", "e", " f"], 6),
+        (["hello world"], 3),  # 11 chars -> ceil(11/4) = 3 > 2 words
+        (["hel", "lo ", "wor", "ld"], 3),
+    ],
+)
+def test_stream_output_estimate_does_not_depend_on_chunk_splits(
+    chunks, expected_tokens, client, api, tracer, server, governed
+):
+    api.chunks = [chunk({"role": "assistant", "content": ""})] + [chunk({"content": part}) for part in chunks]
+    for _ in create(client, stream=True):
+        pass
+    assert settle_fields(server.settles[0]) == estimated(expected_tokens)
+    assert_span_records_the_estimate(tracer.spans[0].attributes, PROMPT_ESTIMATE, expected_tokens)
+
+
+def test_cjk_reasoning_stream_stopped_early_counts_each_character(client, api, tracer, server, governed):
+    reasoning = "先思考一下这个问题"  # 9 Chinese characters
+    api.chunks = [
+        chunk({"role": "assistant", "content": ""}),
+        chunk({"reasoning": reasoning[:4]}),
+        chunk({"reasoning": reasoning[4:]}),
+        chunk({}, "stop", x_groq={"id": "req_1", "usage": USAGE}),
+    ]
+    stop_after(create(client, stream=True), 3)
+    assert settle_fields(server.settles[0]) == estimated(9)
+    assert_span_records_the_estimate(tracer.spans[0].attributes, PROMPT_ESTIMATE, 9)
+
+
+def test_cjk_tool_call_arguments_stream_stopped_early_counts_characters(client, api, tracer, server, governed):
+    # '{"q":"' (1) + 13 CJK + '"}' (1) = 15 tokens (vs ceil(21/4) = 6)
+    api.chunks = [
+        chunk(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "search", "arguments": '{"q":"今天天气'}}],
+            }
+        ),
+        chunk({"tool_calls": [{"index": 0, "function": {"arguments": '很好我想去公园散步"}'}}]}),
+        chunk({}, "tool_calls", x_groq={"id": "req_1", "usage": USAGE}),
+    ]
+    stop_after(create(client, stream=True), 2)
+    assert settle_fields(server.settles[0]) == estimated(15)
+    assert_span_records_the_estimate(tracer.spans[0].attributes, PROMPT_ESTIMATE, 15)
+
+
+def test_cjk_stream_with_reported_usage_keeps_provider_usage(client, api, tracer, server, governed):
+    text = "今天天气很好我想去公园散步"
+    api.chunks = [
+        chunk({"role": "assistant", "content": ""}),
+        chunk({"content": text}),
+        chunk({}, "stop", x_groq={"id": "req_1", "usage": USAGE}),
+    ]
+    for _ in create(client, stream=True):
+        pass
+    assert settle_fields(server.settles[0]) == priced()
+    a = tracer.spans[0].attributes
+    assert [a.get(k) for k in USAGE_KEYS] == [12, 12, 3, 3]
+    assert [a.get(k) for k in SOURCE_KEYS] == ["provider_usage"] * 3

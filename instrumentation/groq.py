@@ -46,7 +46,7 @@ import os
 import threading
 import time
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from traccia.tracer.span import SpanStatus
 
@@ -105,21 +105,60 @@ def _read_tokens(usage: Any) -> Optional[Tuple[int, int, int]]:
     return prompt, completion, min(max(cached, 0), max(prompt, 0))
 
 
-def _output_chars(message: Any) -> int:
-    """Characters of output in a message or delta: its content, reasoning (billed as output
-    tokens by reasoning models) and tool call arguments."""
-    chars = 0
-    for field in ("content", "reasoning"):
-        text = _safe_get(message, field)
-        if isinstance(text, str):
-            chars += len(text)
+def _output_parts(message: Any) -> Tuple[Optional[str], Optional[str], List[Tuple[int, str]]]:
+    """Output text in a message or delta: content, reasoning (billed as output tokens by
+    reasoning models) and (index, arguments) pairs for tool calls."""
+    content = _safe_get(message, "content")
+    reasoning = _safe_get(message, "reasoning")
+    tools: List[Tuple[int, str]] = []
     tool_calls = _safe_get(message, "tool_calls")
     if isinstance(tool_calls, (list, tuple)):
-        for call in tool_calls:
+        for pos, call in enumerate(tool_calls):
             arguments = _safe_get(call, "function.arguments")
-            if isinstance(arguments, str):
-                chars += len(arguments)
-    return chars
+            if isinstance(arguments, str) and arguments:
+                index = _safe_get(call, "index")
+                key = index if isinstance(index, int) and not isinstance(index, bool) else pos
+                tools.append((key, arguments))
+    return (
+        content if isinstance(content, str) and content else None,
+        reasoning if isinstance(reasoning, str) and reasoning else None,
+        tools,
+    )
+
+
+def _collected_output_texts(
+    content: Optional[str],
+    reasoning_parts: Sequence[str],
+    tool_parts: Sequence[Tuple[int, str]],
+) -> List[str]:
+    """Join streamed chunks per field so words split across chunks are not overcounted."""
+    texts: List[str] = []
+    if content:
+        texts.append(content)
+    reasoning = "".join(reasoning_parts)
+    if reasoning:
+        texts.append(reasoning)
+    if tool_parts:
+        by_index: Dict[int, List[str]] = {}
+        for key, arguments in tool_parts:
+            by_index.setdefault(key, []).append(arguments)
+        for parts in by_index.values():
+            joined = "".join(parts)
+            if joined:
+                texts.append(joined)
+    return texts
+
+
+def _count_output_tokens(texts: Sequence[str]) -> int:
+    """Rough token count for output text: words and Chinese or Japanese characters."""
+    if not texts:
+        return 0
+    try:
+        from traccia.processors.token_counter import _heuristic_count
+
+        return sum(_heuristic_count(text) for text in texts if text)
+    except Exception:
+        return 0
 
 
 def _slim_messages(kwargs: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -288,6 +327,8 @@ class _CallState:
         self._aborted = False
         self._left_running = False
         self._parts: List[str] = []
+        self._reasoning_parts: List[str] = []
+        self._tool_parts: List[Tuple[int, str]] = []
         self._chars = 0
         self._chunks = 0
         self._usage: Any = None
@@ -308,10 +349,16 @@ class _CallState:
                 self._usage = usage
             choice = _first_choice(chunk)
             delta = _safe_get(choice, "delta")
-            content = _safe_get(delta, "content")
-            if isinstance(content, str) and content:
+            content, reasoning, tools = _output_parts(delta)
+            if content:
                 self._parts.append(content)
-            self._chars += _output_chars(delta)
+                self._chars += len(content)
+            if reasoning:
+                self._reasoning_parts.append(reasoning)
+                self._chars += len(reasoning)
+            if tools:
+                self._tool_parts.extend(tools)
+                self._chars += sum(len(args) for _, args in tools)
             finish_reason = _safe_get(choice, "finish_reason")
             if finish_reason:
                 self._finish_reason = finish_reason
@@ -561,10 +608,13 @@ class _CallState:
                 message = _safe_get(choice, "message")
                 usage = _safe_get(response, "usage")
                 resp_model = _safe_get(response, "model")
-                chars = _output_chars(message)
+                content, reasoning, tools = _output_parts(message)
+                output_texts: List[str] = [t for t in (content, reasoning) if t] + [
+                    args for _, args in tools
+                ]
+                chars = sum(len(t) for t in output_texts)
                 read = True
-                content = _safe_get(message, "content")
-                completion = content if isinstance(content, str) else None
+                completion = content
                 finish_reason = _safe_get(choice, "finish_reason")
             else:
                 # A stream, or a call whose response was not read. After an error this keeps
@@ -575,12 +625,20 @@ class _CallState:
                 read = self._chunks > 0
                 completion = "".join(self._parts) or None
                 finish_reason = self._finish_reason if kind == _SUCCESS else None
+                output_texts = []
 
             model = resp_model if isinstance(resp_model, str) and resp_model else self.request_model
             tokens = _read_tokens(usage)
             cost = _compute_cost(model, tokens[0], tokens[1], tokens[2]) if tokens else None
             # Without usage, the token counts the span records and the settlement charges.
-            estimate = None if tokens else self._estimate(chars, read)
+            if tokens:
+                estimate = None
+            else:
+                if kind != _SUCCESS or response is _UNSET:
+                    output_texts = _collected_output_texts(
+                        completion, list(self._reasoning_parts), list(self._tool_parts)
+                    )
+                estimate = self._estimate(chars, read, output_texts)
             self._settle_args = (kind, tokens, cost, model, estimate)
 
             self._record_span(tokens, estimate, usage, resp_model, completion, finish_reason)
@@ -620,14 +678,17 @@ class _CallState:
         except Exception:
             pass
 
-    def _estimate(self, chars: int, read: bool) -> Optional[Tuple[int, int]]:
+    def _estimate(
+        self, chars: int, read: bool, texts: Sequence[str] = ()
+    ) -> Optional[Tuple[int, int]]:
         """Input and output token estimates for a call with output but no reported usage: the
-        prompt as estimated for the policy check, and the output from the characters received
-        (content, reasoning and tool call arguments) at four a token, at least one, since Groq
-        bills a started completion. None when nothing of the response was received."""
+        prompt as estimated for the policy check, and the output as the larger of characters / 4
+        and the count of words and Chinese or Japanese characters (at least one, since Groq bills
+        a started completion). None when nothing of the response was received."""
         if not read and chars <= 0:
             return None
-        return self.prompt_tokens or 0, max(math.ceil(chars / 4), 1)
+        words = _count_output_tokens(texts)
+        return self.prompt_tokens or 0, max(math.ceil(chars / 4), words, 1)
 
     def _record_span(self, tokens, estimate, usage, resp_model, completion, finish_reason) -> None:
         span = self.span
