@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- A UTF-8 byte order mark, as Windows PowerShell 5.1 writes it, is accepted in a TOML config file, in a `.env` read by the SDK, and in a `.env` read by the CLI with or without python-dotenv. Before, `init()` raised `ConfigError` for such a `traccia.toml`, and the variable on the first line of `.env` was ignored
 - `extract_parent_context()` / `extract_trace_context()` / `extract_traceparent()` find an incoming `traceparent` whatever case the header name has (`Traceparent`, `TRACEPARENT`). Before, only the all-lowercase spelling was read, so a server span started from headers such as Flask's `dict(request.headers)` began a new trace instead of continuing the caller's. `tracestate` was already read case-insensitively
 - Gemini costs include thinking tokens, which Google bills at the output rate. Before, `llm.cost.usd`, the cost metric and the amount settled with Spend Cap counted only the visible output, so calls to thinking models came out several times too low (#46)
 - `load_prompt()` and the dataset and scorer names given to `evaluate()` are encoded in the request URL, as in the Node SDK. Before, a name with `#`, `?` or `/` asked the server for another name: `load_prompt("C# review", version=3)` requested the prompt `C` and dropped the version
@@ -18,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - OpenAI chat calls given `messages` as a generator send those messages. Before, tracing read the generator first and the request went out with an empty list
 - `@observe(as_type="llm", skip_args=["messages"])` (or `["prompt"]`) no longer records the skipped argument as `llm.prompt`. Before, only the attribute named after the argument was left out
 - Calls without provider usage or a known tokenizer count each Chinese character and Japanese kana when tokens are estimated. Before, the text was split at spaces, so a whole Chinese or Japanese paragraph counted as a few tokens and `llm.cost.usd` came out close to zero.
+- Estimated token counts treat text that spells a tokenizer special token, such as `<|endoftext|>`, as ordinary text. Before, tiktoken raised on it and the estimate fell back to counting words, so the tokens and cost of a prompt or completion that mentions one came out too low
 
 ## [0.1.38] - 2026-12-23
 

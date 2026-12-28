@@ -1,10 +1,15 @@
 """Tests for config file loading and priority."""
 
+import importlib.util
 import os
+import sys
 import tempfile
+import types
 from pathlib import Path
 import unittest
-from traccia import config, init, stop_tracing
+from unittest.mock import patch
+from traccia import cli, config, init, stop_tracing
+from traccia.errors import ConfigError
 
 
 class TestConfigFileLoading(unittest.TestCase):
@@ -37,6 +42,56 @@ enable_patching = false
             finally:
                 os.unlink(f.name)
     
+    def test_files_saved_with_a_bom(self):
+        """Windows PowerShell 5.1 writes UTF-8 with a BOM."""
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_path = Path(tmp) / "traccia.toml"
+            toml_path.write_text("[tracing]\nsample_rate = 0.5\n", encoding="utf-8-sig")
+            env_path = Path(tmp) / ".env"
+            env_path.write_text("TRACCIA_BOM_TEST=1\n", encoding="utf-8-sig")
+
+            self.assertEqual(config.load_toml_config(str(toml_path))["tracing"]["sample_rate"], 0.5)
+            try:
+                config.load_dotenv(str(env_path))
+                self.assertEqual(os.environ.get("TRACCIA_BOM_TEST"), "1")
+            finally:
+                for key in [k for k in os.environ if k.endswith("TRACCIA_BOM_TEST")]:
+                    del os.environ[key]
+
+    def test_cli_env_file_saved_with_a_bom(self):
+        """The CLI reads .env with python-dotenv if installed, else with its own parser."""
+        def fake_load_dotenv(dotenv_path, override=False, encoding="utf-8"):
+            with open(dotenv_path, encoding=encoding) as f:
+                key, _, value = f.read().strip().partition("=")
+            os.environ.setdefault(key, value)
+
+        fake = types.SimpleNamespace(load_dotenv=fake_load_dotenv)
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("TRACCIA_BOM_TEST=1\n", encoding="utf-8-sig")
+            os.chdir(tmp)
+            try:
+                # None in sys.modules makes the import raise ImportError.
+                for name, module in (("python-dotenv", fake), ("own parser", None)):
+                    modules = patch.dict(sys.modules, {"dotenv": module})
+                    with self.subTest(name), modules, patch.dict(os.environ):
+                        cli._load_dotenv_if_present()
+                        self.assertEqual(os.environ.get("TRACCIA_BOM_TEST"), "1")
+            finally:
+                os.chdir(cwd)
+
+    def test_toml_line_endings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "traccia.toml"
+            path.write_bytes(b'[tracing]\r\nauto_trace_name = """a\r\nb"""\r\n')
+            self.assertEqual(
+                config.load_toml_config(str(path))["tracing"]["auto_trace_name"], "a\nb"
+            )
+            if importlib.util.find_spec("tomli"):
+                path.write_bytes(b"[tracing]\rsample_rate = 0.5\r")
+                with self.assertRaises(ConfigError):
+                    config.load_toml_config(str(path))
+
     def test_load_toml_config_missing_file(self):
         """Test that loading missing file returns empty dict."""
         loaded = config.load_toml_config("/nonexistent/file.toml")
