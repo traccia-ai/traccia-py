@@ -14,6 +14,7 @@ from traccia.governance.policy import (
     AgentBlockedError,
     AgentStatusCache,
     _InFlightCoalescer,
+    _block_url,
     _derive_base_url,
     _status_url,
     check_agent_status,
@@ -48,6 +49,20 @@ def test_status_url_override():
     gov_config.status_check_endpoint = None
 
 
+def test_status_url_encodes_reserved_characters():
+    assert (
+        _status_url("https://api.traccia.ai", "team/refund?bot")
+        == "https://api.traccia.ai/api/v1/agents/team%2Frefund%3Fbot/status"
+    )
+
+
+def test_block_url_encodes_reserved_characters():
+    assert (
+        _block_url("https://api.traccia.ai", "team/refund?bot")
+        == "https://api.traccia.ai/api/v1/agents/team%2Frefund%3Fbot/blocks"
+    )
+
+
 def test_cache_hit():
     cache = AgentStatusCache(ttl_seconds=60)
     cache.set("a1", "allowed")
@@ -59,6 +74,13 @@ def test_cache_expiry():
     cache.set("a1", "allowed")
     time.sleep(0.01)
     assert cache.get("a1") is None
+
+
+def test_cache_expiry_drops_sent_at():
+    cache = AgentStatusCache(ttl_seconds=0)
+    cache.set("a1", "allowed")
+    assert cache.get("a1") is None
+    assert cache._sent_at == {}
 
 
 @patch("traccia.governance.policy._http_session")

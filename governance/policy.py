@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import Future
 from typing import Any, Callable, Dict, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -135,6 +135,7 @@ class AgentStatusCache:
             if time.time() - timestamp < self.ttl_seconds:
                 return status, policy_id, tools
             del self._cache[key]
+            self._sent_at.pop(key, None)
             return None
 
     def set(
@@ -234,15 +235,17 @@ def _derive_base_url(traces_endpoint: str) -> str:
 
 
 def _status_url(base_url: str, agent_id: str) -> str:
+    quoted = quote(str(agent_id), safe="")
     if gov_config.status_check_endpoint:
-        return gov_config.status_check_endpoint.format(agent_id=agent_id)
-    return f"{base_url}{DEFAULT_STATUS_PATH.format(agent_id=agent_id)}"
+        return gov_config.status_check_endpoint.format(agent_id=quoted)
+    return f"{base_url}{DEFAULT_STATUS_PATH.format(agent_id=quoted)}"
 
 
 def _block_url(base_url: str, agent_id: str) -> str:
+    quoted = quote(str(agent_id), safe="")
     if gov_config.post_block_endpoint:
-        return gov_config.post_block_endpoint.format(agent_id=agent_id)
-    return f"{base_url}{DEFAULT_BLOCK_PATH.format(agent_id=agent_id)}"
+        return gov_config.post_block_endpoint.format(agent_id=quoted)
+    return f"{base_url}{DEFAULT_BLOCK_PATH.format(agent_id=quoted)}"
 
 
 def _idempotency_tools(answer: Dict[str, Any]) -> Dict[str, Dict]:
