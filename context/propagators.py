@@ -159,26 +159,12 @@ def inject_tracestate(headers: Dict[str, str], context: SpanContext) -> None:
     if not context.trace_state:
         return
     
-    # Parse tracestate and create OTel TraceState
-    parsed = parse_tracestate(context.trace_state)
-    if parsed:
-        trace_state = TraceState([(k, v) for k, v in parsed.items()])
-        
-        # Convert Traccia context to OTel context with tracestate
-        otel_context = _traccia_to_otel_context(context)
-        # Update trace_state
-        otel_context = OTelSpanContext(
-            trace_id=otel_context.trace_id,
-            span_id=otel_context.span_id,
-            is_remote=otel_context.is_remote,
-            trace_flags=otel_context.trace_flags,
-            trace_state=trace_state,
-        )
-        
-        # Create span with context and inject
-        span = NonRecordingSpan(otel_context)
-        ctx = set_span_in_context(span)
-        _propagator.inject(carrier=headers, context=ctx)
+    # OpenTelemetry writes both headers. Only propagate the state here so
+    # the caller's outgoing span ID survives when the state came from a parent.
+    carrier: Dict[str, str] = {}
+    inject_traceparent(carrier, context)
+    if "tracestate" in carrier:
+        headers[_header_key(headers, "tracestate")] = carrier["tracestate"]
 
 
 def extract_traceparent(headers: Dict[str, str]) -> Optional[SpanContext]:
@@ -261,7 +247,7 @@ def _otel_to_traccia_context(otel_context: OTelSpanContext, tracestate_str: Opti
     """Convert OTel SpanContext to Traccia SpanContext."""
     trace_id = format_trace_id(otel_context.trace_id)
     span_id = format_span_id(otel_context.span_id)
-    trace_flags = 1 if otel_context.trace_flags.sampled else 0
+    trace_flags = int(otel_context.trace_flags)
     
     # Format trace_state
     trace_state = None
