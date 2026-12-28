@@ -137,6 +137,13 @@ class TestMetricsRecorder(unittest.TestCase):
         self.token_hist.record.assert_not_called()
         self.cost_hist.record.assert_not_called()
 
+    def test_sample_rate_zero_never_records_even_when_random_returns_zero(self):
+        """sample_rate=0 disables metrics even when random.random() returns 0.0."""
+        recorder = MetricsRecorder(self.metrics, sample_rate=0.0)
+        with patch("random.random", return_value=0.0):
+            recorder.record_exception()
+        self.exception_counter.add.assert_not_called()
+
 
 class TestGlobalRecorder(unittest.TestCase):
     """Test global recorder and custom metrics API."""
@@ -164,6 +171,58 @@ class TestGlobalRecorder(unittest.TestCase):
         """record_histogram does nothing when recorder is None."""
         set_global_recorder(None)
         record_histogram("test_hist", 1.0)  # Should not raise
+
+
+    def test_disabled_custom_metrics_do_not_create_instruments(self):
+        recorder = MetricsRecorder({}, sample_rate=0.0)
+        recorder._meter = MagicMock()
+        set_global_recorder(recorder)
+        with patch("random.random", return_value=0.0):
+            record_counter("custom.events")
+            record_histogram("custom.latency", 0.25)
+        recorder._meter.create_counter.assert_not_called()
+        recorder._meter.create_histogram.assert_not_called()
+
+    def test_custom_sampling_applies_to_cached_instruments(self):
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+        reader = InMemoryMetricReader()
+        provider = MeterProvider(metric_readers=[reader])
+        self.addCleanup(provider.shutdown)
+        recorder = MetricsRecorder({}, sample_rate=0.5)
+        recorder._meter = provider.get_meter("custom.metrics")
+        set_global_recorder(recorder)
+
+        for draw, amount in [(0.25, 2), (0.5, 10), (0.75, 100)]:
+            with patch("random.random", return_value=draw):
+                record_counter("custom.events", amount, {"route": "search"})
+                record_histogram("custom.latency", amount, unit="ms")
+
+        data = reader.get_metrics_data()
+        metrics = {
+            metric.name: metric
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+        }
+        counter = metrics["custom.events"].data.data_points[0]
+        self.assertEqual(counter.value, 2)
+        self.assertEqual(counter.attributes["route"], "search")
+        histogram = metrics["custom.latency"]
+        self.assertEqual(histogram.unit, "ms")
+        self.assertEqual(histogram.data.data_points[0].count, 1)
+        self.assertEqual(histogram.data.data_points[0].sum, 2)
+
+    def test_full_sampling_records_custom_metrics_without_drawing(self):
+        recorder = MetricsRecorder({}, sample_rate=1.0)
+        recorder._meter = MagicMock()
+        set_global_recorder(recorder)
+        with patch("random.random", side_effect=AssertionError):
+            record_counter("custom.events", 3)
+            record_histogram("custom.latency", 1.5)
+        recorder._meter.create_counter.return_value.add.assert_called_once_with(3, attributes={})
+        recorder._meter.create_histogram.return_value.record.assert_called_once_with(1.5, attributes={})
 
 
 class TestMetricsConfig(unittest.TestCase):

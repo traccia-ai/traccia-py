@@ -110,7 +110,7 @@ class MetricsRecorder:
         if self.sample_rate >= 1.0:
             return True
         import random
-        return random.random() <= self.sample_rate
+        return random.random() < self.sample_rate
 
     def record_token_usage(
         self,
