@@ -465,9 +465,9 @@ def start_tracing(
     openai_agents: Optional[bool] = None,  # Auto-install OpenAI Agents integration
     crewai: Optional[bool] = None,  # Auto-install CrewAI integration
     guardrail_heuristics: Optional[bool] = None,  # Tier C heuristic guardrail detection (default True)
-    enable_metrics: bool = True,  # Enable metrics
+    enable_metrics: Optional[bool] = None,  # Enable metrics
     metrics_endpoint: Optional[str] = None,  # Metrics endpoint
-    metrics_sample_rate: float = 1.0,  # Metrics sampling rate
+    metrics_sample_rate: Optional[float] = None,  # Metrics sampling rate
     service_role: Optional[str] = None,  # Optional logical role (e.g. orchestrator)
     compliance: Optional[dict] = None,  # e.g. {"frameworks": ["eu_ai_act"], "risk_tier": "high"}
     redact_pii: Optional[bool] = None,  # Mask email/phone/SSN on sensitive span attrs before export
@@ -501,11 +501,29 @@ def start_tracing(
     
     # Flat dict — nested load_config_from_env() would hide api_key/endpoint
     # under tracing.* and OTLP would export with no Authorization header.
-    # Only api_key, endpoint and sample_rate are read here; init() already resolved the rest, so
-    # an overridden variable must not be parsed again. An explicit sample rate wins, so its
-    # variable is not read either (a bad value there must not stop startup).
-    env_needed = {"api_key", "endpoint"} | ({"sample_rate"} if sample_rate is None else set())
+    # Skip overridden variables, including when an explicit rate is zero.
+    env_needed = {"api_key", "endpoint"}
+    if sample_rate is None:
+        env_needed.add("sample_rate")
+    if enable_metrics is None:
+        env_needed.add("enable_metrics")
     env_cfg = sdk_config.load_config_from_env(flat=True, skip=set(sdk_config.ENV_VAR_MAPPING) - env_needed)
+    if enable_metrics is None:
+        enable_metrics = env_cfg.get("enable_metrics", True)
+    if enable_metrics:
+        metrics_needed = set()
+        if metrics_sample_rate is None:
+            metrics_needed.add("metrics_sample_rate")
+        if metrics_endpoint is None:
+            metrics_needed.add("metrics_endpoint")
+        if metrics_needed:
+            metrics_cfg = sdk_config.load_config_from_env(
+                flat=True, skip=set(sdk_config.ENV_VAR_MAPPING) - metrics_needed
+            )
+            if metrics_sample_rate is None:
+                metrics_sample_rate = metrics_cfg.get("metrics_sample_rate", 1.0)
+            if metrics_endpoint is None:
+                metrics_endpoint = metrics_cfg.get("metrics_endpoint")
 
     # Apply any explicit overrides
     if api_key:
@@ -1299,14 +1317,10 @@ def _initialize_metrics(
     # Determine metrics endpoint: default to {traces_base}/v2/metrics
     if not metrics_endpoint:
         if endpoint:
-            # Replace /v1/traces or /v2/traces with /v2/metrics
-            if endpoint.endswith("/v1/traces"):
-                metrics_endpoint = endpoint.replace("/v1/traces", "/v2/metrics")
-            elif endpoint.endswith("/v2/traces"):
-                metrics_endpoint = endpoint.replace("/v2/traces", "/v2/metrics")
-            else:
-                # Append /v2/metrics to base
-                metrics_endpoint = endpoint.rstrip("/") + "/v2/metrics"
+            base = endpoint.rstrip("/")
+            if base.endswith(("/v1/traces", "/v2/traces")):
+                base = base[:-len("/v1/traces")]
+            metrics_endpoint = base + "/v2/metrics"
         else:
             # Use default endpoint
             metrics_endpoint = DEFAULT_OTLP_TRACE_ENDPOINT.replace("/v2/traces", "/v2/metrics")
