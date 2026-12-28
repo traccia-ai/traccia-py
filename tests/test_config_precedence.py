@@ -441,3 +441,67 @@ def test_project_id_environment_variable_wins_over_the_legacy_one(clean_env, mon
     monkeypatch.setenv("TRACCIA_PROJECT_ID", "id-project")
     _init()
     assert traccia.runtime_config.get_project_id() == "id-project"
+
+
+@pytest.fixture
+def metrics_calls(clean_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(auto, "_initialize_metrics", lambda **kwargs: calls.append(kwargs))
+    return calls
+
+
+def _start_with_metrics(**kwargs):
+    auto.start_tracing(
+        exporter=CollectingExporter(), api_key="test-key", enable_patching=False, load_env=False, **kwargs
+    )
+
+
+def test_start_tracing_reads_metrics_environment(metrics_calls, monkeypatch):
+    monkeypatch.setenv("TRACCIA_METRICS_SAMPLE_RATE", "0")
+    monkeypatch.setenv("TRACCIA_METRICS_ENDPOINT", "http://localhost:4318/v1/metrics")
+    _start_with_metrics()
+    assert metrics_calls[0]["metrics_sample_rate"] == 0
+    assert metrics_calls[0]["metrics_endpoint"] == "http://localhost:4318/v1/metrics"
+
+
+def test_start_tracing_can_disable_metrics_from_environment(metrics_calls, monkeypatch):
+    monkeypatch.setenv("TRACCIA_ENABLE_METRICS", "false")
+    _start_with_metrics()
+    assert not metrics_calls
+
+
+def test_explicit_metrics_skip_overridden_environment(metrics_calls, monkeypatch):
+    monkeypatch.setenv("TRACCIA_METRICS_SAMPLE_RATE", "invalid")
+    monkeypatch.setenv("TRACCIA_ENABLE_METRICS", "false")
+    monkeypatch.setenv("TRACCIA_METRICS_ENDPOINT", "http://localhost:9999/ignored")
+    _start_with_metrics(enable_metrics=True, metrics_sample_rate=0, metrics_endpoint="http://localhost:4318/m")
+    assert metrics_calls[0]["metrics_sample_rate"] == 0
+    assert metrics_calls[0]["metrics_endpoint"] == "http://localhost:4318/m"
+
+
+def test_disabled_metrics_skip_invalid_rate(metrics_calls, monkeypatch):
+    monkeypatch.setenv("TRACCIA_METRICS_SAMPLE_RATE", "invalid")
+    _start_with_metrics(enable_metrics=False)
+    assert not metrics_calls
+
+
+@pytest.mark.parametrize("suffix", ["v1/traces/", "v2/traces//", "v2/traces", ""])
+def test_derived_metrics_endpoint(monkeypatch, suffix):
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+
+    class ExporterCreated(Exception):
+        pass
+
+    def capture(self, **kwargs):
+        raise ExporterCreated(kwargs["endpoint"])
+
+    monkeypatch.setattr(OTLPMetricExporter, "__init__", capture)
+    with pytest.raises(ExporterCreated) as captured:
+        auto._initialize_metrics(
+            endpoint=f"http://localhost:4318/base/{suffix}",
+            api_key=None,
+            metrics_endpoint=None,
+            metrics_sample_rate=1.0,
+            service_name="test",
+        )
+    assert captured.value.args[0] == "http://localhost:4318/base/v2/metrics"
