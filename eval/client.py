@@ -61,7 +61,8 @@ def fetch_dataset_items(dataset_id: str, **cred) -> List[Dict[str, Any]]:
 
 
 def fetch_dataset_items_payload(dataset_id: str, **cred) -> Dict[str, Any]:
-    data = _request("GET", f"/api/v1/eval-runtime/datasets/{dataset_id}/items", **cred)
+    path = f"/api/v1/eval-runtime/datasets/{quote(str(dataset_id), safe='')}/items"
+    data = _request("GET", path, **cred)
     return data if isinstance(data, dict) else {"items": []}
 
 
@@ -149,7 +150,7 @@ def create_experiment(
 
 
 def fetch_experiment(experiment_id: str, **cred) -> Dict[str, Any]:
-    return _request("GET", f"/api/v1/eval-runtime/experiments/{experiment_id}", **cred)
+    return _request("GET", f"/api/v1/eval-runtime/experiments/{quote(str(experiment_id), safe='')}", **cred)
 
 
 def resolve_prompt_version_ids(
