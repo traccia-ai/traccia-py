@@ -121,7 +121,10 @@ def _completion_text(resp: Any) -> Optional[str]:
     Tool-use and thinking blocks are not reply text. Content may be SDK block
     objects or dicts.
     """
-    content = _safe_get(resp, "content")
+    try:
+        content = _safe_get(resp, "content")
+    except Exception:
+        return None
     if isinstance(content, str):
         return content or None
     if not isinstance(content, (list, tuple)):

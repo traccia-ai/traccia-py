@@ -107,3 +107,17 @@ def test_tool_only_reply_sets_no_completion(sdk, tracer):
     patch_anthropic()
     sdk.Messages().create(model="claude-x", max_tokens=5, messages=[])
     assert "llm.completion" not in tracer.spans[0].attributes
+def test_unreadable_content_property_returns_none_without_failing_call(sdk, tracer):
+    import httpx
+
+    class UnreadStreamResponse:
+        @property
+        def content(self):
+            raise httpx.ResponseNotRead()
+
+    resp = UnreadStreamResponse()
+    sdk.holder["response"] = resp
+    patch_anthropic()
+    result = sdk.Messages().create(model="claude-x", max_tokens=5, messages=[], stream=True)
+    assert result is resp
+    assert "llm.completion" not in tracer.spans[0].attributes
