@@ -1050,3 +1050,58 @@ class TestThoughtTokens:
             processor.on_end(span)
             assert span.attributes["llm.cost.usd"] == pytest.approx(cost)
             assert span.attributes.get("llm.usage.completion_tokens") == completion
+
+
+class TestLivePricingOverrides:
+    """A table may be edited between calls without changing its identity or length."""
+
+    @pytest.mark.parametrize("initial", [False, True])
+    @pytest.mark.parametrize("replace_entry", [False, True])
+    def test_override_precedence_uses_current_entry(self, initial, replace_entry):
+        from traccia.processors.cost_engine import OVERRIDE_FLAG, compute_cost_detail
+
+        table = {
+            "openai/gpt-4o": {"prompt": 0.005, "completion": 0.015},
+            "gpt-4o": {"prompt": 2.0, "completion": 2.0, OVERRIDE_FLAG: initial},
+        }
+
+        for enabled in (initial, not initial, initial):
+            if replace_entry:
+                table["gpt-4o"] = {**table["gpt-4o"], OVERRIDE_FLAG: enabled}
+            else:
+                table["gpt-4o"][OVERRIDE_FLAG] = enabled
+            detail = compute_cost_detail("gpt-4o", 1000, 1000, table, vendor="openai")
+            assert detail["model_key"] == ("gpt-4o" if enabled else "openai/gpt-4o")
+            assert detail["cost"] == pytest.approx(4.0 if enabled else 0.02)
+
+    @pytest.mark.parametrize("keep_vendor_price", [False, True])
+    def test_removed_override_does_not_break_vendor_lookup(self, keep_vendor_price):
+        from traccia.processors.cost_engine import (
+            OVERRIDE_FLAG,
+            match_pricing_model_key,
+        )
+
+        table = {"llama": {"prompt": 1.0, OVERRIDE_FLAG: True}}
+        if keep_vendor_price:
+            table["groq/llama"] = {"prompt": 0.25}
+        assert match_pricing_model_key("llama", table, "groq") == "llama"
+
+        del table["llama"]
+        table["another-model"] = {"prompt": 0.1}
+        assert match_pricing_model_key("llama", table, "groq") == (
+            "groq/llama" if keep_vendor_price else None
+        )
+
+    def test_replacing_override_with_another_vendors_entry(self):
+        from traccia.processors.cost_engine import (
+            OVERRIDE_FLAG,
+            match_pricing_model_key,
+        )
+
+        table = {
+            "openai/gpt-4o": {"prompt": 0.005},
+            "gpt-4o": {"prompt": 2.0, OVERRIDE_FLAG: True},
+        }
+        assert match_pricing_model_key("gpt-4o", table, "openai") == "gpt-4o"
+        table["gpt-4o"] = {"prompt": 4.0, OVERRIDE_FLAG: True, "_provider": "azure"}
+        assert match_pricing_model_key("gpt-4o", table, "openai") == "openai/gpt-4o"
