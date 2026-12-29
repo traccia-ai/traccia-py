@@ -199,6 +199,14 @@ def _adapter():
     return provider, exporter
 
 
+def test_adapter_add_event_preserves_explicit_zero_timestamp():
+    provider, _ = _adapter()
+    span = provider.get_tracer("t").start_span("s")
+    span.add_event("e", timestamp_ns=0)
+    assert span.events[0]["timestamp_ns"] == 0
+    assert span._otel_span._events[0].timestamp == 0
+
+
 @pytest.mark.parametrize("implementation", ["native", "adapter"])
 def test_a_falsey_exception_is_recorded_on_sync_exit(exported, implementation):
     provider, exporter = exported if implementation == "native" else _adapter()

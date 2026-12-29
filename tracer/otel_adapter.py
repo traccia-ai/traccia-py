@@ -243,7 +243,7 @@ class TracciaSpanAdapter:
         event_dict = {
             "name": name,
             "attributes": dict(attributes) if attributes else {},
-            "timestamp_ns": timestamp_ns or time.time_ns(),
+            "timestamp_ns": timestamp_ns if timestamp_ns is not None else time.time_ns(),
         }
         self.events.append(event_dict)
         
