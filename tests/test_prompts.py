@@ -19,6 +19,7 @@ from traccia.prompts import (
     configure_prompts,
 )
 import traccia.prompts as prompts_mod
+from traccia import client_config
 from traccia.prompts.compile import compile_body
 from traccia.processors.redaction_processor import redact_attributes
 
@@ -28,12 +29,15 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "compile-fixtures.json
 
 @pytest.fixture(autouse=True)
 def _clean_cache():
+    # load_prompt neither reads the cache nor fetches without an API key
+    client_config.set_client_config("test-key", "https://api.example/v1/traces")
     reset_prompt_cache()
     prompts_mod._reset_fetch_impl_for_tests()
     configure_prompts(cache_ttl_s=60)
     yield
     reset_prompt_cache()
     prompts_mod._reset_fetch_impl_for_tests()
+    client_config.clear_client_config()
 
 
 def test_f49_fixtures_parity():
@@ -222,3 +226,41 @@ def test_declared_variables_do_not_hide_template_vars():
 
     with pytest.raises(CompileError, match=r'Missing required variables: foo'):
         compile_string('{{foo}}', {'bar': 'B'}, required=['bar'])
+
+
+def test_no_key_skips_cache_and_fetch_even_if_a_key_appears_mid_call(monkeypatch):
+    """Without a key load_prompt must not fetch: the fetcher resolves credentials on its
+    own, so a key set after the lookup would put a workspace prompt under the no-key entry."""
+    # A key from ~/.traccia/config.toml or ./traccia.toml must not leak into the test
+    monkeypatch.delenv("TRACCIA_PROMPT_API_BASE", raising=False)
+    monkeypatch.setattr(
+        "traccia.config.load_config",
+        lambda *a, **k: type("C", (), {"tracing": type("T", (), {"api_key": None, "endpoint": None})()})(),
+    )
+    real_identity = prompts_mod.resolve_backend_identity
+    calls = []
+
+    def identity_then_key_appears():
+        client_config.clear_client_config()
+        monkeypatch.delenv("TRACCIA_API_KEY", raising=False)
+        try:
+            return real_identity()
+        finally:
+            client_config.set_client_config("key-a", "https://a.example/v1/traces")
+
+    monkeypatch.setattr(prompts_mod, "resolve_backend_identity", identity_then_key_appears)
+
+    def fake_fetch(name, **kwargs):
+        calls.append(kwargs)
+        return {
+            "name": name, "type": "text", "version": 1, "version_id": "v1",
+            "label": "production", "body": {"text": "workspace prompt"},
+        }, None
+
+    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
+    fallback = {"type": "chat", "messages": [{"role": "system", "content": "offline"}]}
+
+    assert load_prompt("greeting", fallback=fallback).is_fallback is True
+    with pytest.raises(PromptFetchError):
+        load_prompt("greeting")
+    assert calls == []
