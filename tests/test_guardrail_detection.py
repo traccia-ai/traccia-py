@@ -211,6 +211,32 @@ class TestExplicitDetector:
         assert len(findings) == 1
         assert findings[0].confidence == Confidence.MEDIUM
 
+    def test_manual_observe_guardrail_string_false_not_triggered(self):
+        attrs = {
+            "span.type": "guardrail",
+            "guardrail.name": "pii_scanner",
+            "guardrail.category": "pii",
+            "guardrail.triggered": "false",
+        }
+        findings = detect_explicit(attrs, trace_id="t1", span_id="s1")
+        assert len(findings) == 1
+        assert findings[0].triggered is False
+        assert findings[0].status == FindingStatus.NOT_TRIGGERED
+
+        summary = evaluate_run([attrs], ["s1"], findings, trace_id="t1")
+        assert "pii" not in summary.triggered_categories
+
+    def test_openai_agents_guardrail_string_zero_not_triggered(self):
+        attrs = {
+            "agent.span.type": "guardrail",
+            "agent.guardrail.name": "safety",
+            "agent.guardrail.triggered": "0",
+        }
+        findings = detect_explicit(attrs, trace_id="t1", span_id="s1")
+        assert len(findings) == 1
+        assert findings[0].triggered is False
+        assert findings[0].status == FindingStatus.NOT_TRIGGERED
+
     def test_no_findings_for_non_guardrail_span(self):
         attrs = {"span.type": "llm", "llm.model": "gpt-4"}
         findings = detect_explicit(attrs)
@@ -277,6 +303,16 @@ class TestHeuristicDetector:
         assert f.category == GuardrailCategory.TOOL_PERMISSION
         assert f.source_type == SourceType.HEURISTIC
         assert f.confidence == Confidence.LOW
+
+    def test_tool_denial_error_with_uppercase_span_type(self):
+        attrs = {
+            "span.type": "TOOL",
+            "error.type": "PermissionError",
+            "error.message": "Permission denied",
+        }
+        findings = detect_heuristic(attrs, trace_id="t1", span_id="s1")
+        assert len(findings) == 1
+        assert findings[0].category == GuardrailCategory.TOOL_PERMISSION
 
     def test_no_finding_for_generic_error(self):
         attrs = {
@@ -355,6 +391,11 @@ class TestEvaluateRun:
         assert "handles_user_text" in summary.capabilities_observed
         assert "produces_user_text" in summary.capabilities_observed
         assert "uses_tools" in summary.capabilities_observed
+
+    def test_capabilities_detected_for_uppercase_span_type(self):
+        summary = evaluate_run([{"span.type": "TOOL"}], ["s1"], [], trace_id="t1")
+        assert "uses_tools" in summary.capabilities_observed
+        assert GuardrailCategory.TOOL_PERMISSION in {m.category for m in summary.missing_categories}
 
     def test_missing_guardrails_for_llm_with_tools(self):
         spans = [self._make_llm_span(), self._make_tool_span()]
@@ -1091,6 +1132,16 @@ class TestTierBExtended:
         assert findings[0].confidence == Confidence.MEDIUM
         assert findings[0].detection_reason == "anthropic_error_message_policy_phrase"
 
+    def test_anthropic_policy_violation_on_uppercase_llm_span(self):
+        attrs = {
+            "span.type": "LLM",
+            "llm.vendor": "anthropic",
+            "error.message": "Your request violates Anthropic's usage policy.",
+        }
+        findings = detect_provider_native(attrs)
+        assert len(findings) == 1
+        assert findings[0].detection_reason == "anthropic_error_message_policy_phrase"
+
     def test_anthropic_policy_not_fired_without_llm_span_signals(self):
         """Policy phrase on non-LLM span (no model/prompt/completion) is ignored."""
         attrs = {
@@ -1266,3 +1317,32 @@ class TestCapabilityConfidence:
         for m in summary.missing_categories:
             if m.category == GuardrailCategory.TOOL_PERMISSION:
                 assert m.missing_confidence == Confidence.HIGH
+
+
+def test_explicit_guardrail_normalizes_span_type_case():
+    f_agent = detect_explicit(
+        {
+            "agent.span.type": "GUARDRAIL",
+            "agent.guardrail.name": "content_filter",
+            "agent.guardrail.triggered": "true",
+        }
+    )
+    assert len(f_agent) == 1
+    assert f_agent[0].triggered is True
+
+    f_generic = detect_explicit(
+        {
+            "span.type": "Guardrail",
+            "guardrail.name": "pii_guard",
+            "guardrail.triggered": "false",
+        }
+    )
+    assert len(f_generic) == 1
+    assert f_generic[0].triggered is False
+
+
+def test_looks_like_llm_span_accepts_uppercase_agent_span_type():
+    from traccia.guardrails.detectors import _looks_like_llm_span
+
+    assert _looks_like_llm_span({"agent.span.type": "LLM"}) is True
+    assert _looks_like_llm_span({"span.type": "Llm"}) is True

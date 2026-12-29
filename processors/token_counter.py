@@ -8,6 +8,7 @@ Best practice:
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional, Tuple
 
 from traccia.tracer.provider import SpanProcessor
@@ -53,6 +54,12 @@ def _encoding_for_model(model: Optional[str]):
     return None
 
 
+def _encoded_length(encoding: Any, text: str) -> int:
+    """Tokens in *text*. By default tiktoken raises on text that spells a special token, such as
+    "<|endoftext|>"; in a prompt or completion that is ordinary text."""
+    return len(encoding.encode(text, disallowed_special=()))
+
+
 def _count_with_tiktoken(text: str, model: Optional[str]) -> Optional[int]:
     if tiktoken is None or not text:
         return None
@@ -60,22 +67,33 @@ def _count_with_tiktoken(text: str, model: Optional[str]) -> Optional[int]:
     if encoding is None:
         return None
     try:
-        return len(encoding.encode(text))
+        return _encoded_length(encoding, text)
     except Exception:
         return None
+
+
+# Chinese and Japanese are written without spaces, so each Chinese character or kana counts by
+# itself; any other run without whitespace is one word.
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_HEURISTIC_TOKEN = re.compile(f"[{_CJK}]|[^\\s{_CJK}]+")
+
+
+def _heuristic_count(text: str) -> int:
+    """A rough token count for text without a known tokenizer."""
+    return sum(1 for _ in _HEURISTIC_TOKEN.finditer(text))
 
 
 def estimate_tokens_from_text(text: str, model: Optional[str] = None) -> int:
     """
     Estimate tokens. Prefer model-accurate count via tiktoken when available,
-    otherwise fall back to a rough whitespace split.
+    otherwise fall back to a rough count of words and Chinese or Japanese characters.
     """
     if not text:
         return 0
     exact = _count_with_tiktoken(text, model)
     if exact is not None:
         return exact
-    return len(text.split())
+    return _heuristic_count(text)
 
 
 def estimate_tokens_from_text_with_source(
@@ -91,7 +109,7 @@ def estimate_tokens_from_text_with_source(
     exact = _count_with_tiktoken(text, model)
     if exact is not None:
         return exact, "estimated.tiktoken"
-    return len(text.split()), "estimated.heuristic"
+    return _heuristic_count(text), "estimated.heuristic"
 
 
 def _openai_chat_overhead(model: Optional[str]) -> Tuple[int, int, int]:
@@ -128,7 +146,7 @@ def estimate_openai_chat_prompt_tokens_with_source(
                 content = str(content)
             parts.append(f"{role} {content}".strip())
         text = "\n".join([p for p in parts if p])
-        return (len(text.split()), "estimated.chat_heuristic")
+        return (_heuristic_count(text), "estimated.chat_heuristic")
     try:
         encoding = _encoding_for_model(model) or tiktoken.get_encoding("cl100k_base")
     except Exception:
@@ -145,11 +163,11 @@ def estimate_openai_chat_prompt_tokens_with_source(
         content = msg.get("content") or ""
         if not isinstance(content, str):
             content = str(content)
-        total += len(encoding.encode(str(role)))
-        total += len(encoding.encode(content))
+        total += _encoded_length(encoding, str(role))
+        total += _encoded_length(encoding, content)
         if name:
             total += tokens_per_name
-            total += len(encoding.encode(str(name)))
+            total += _encoded_length(encoding, str(name))
     total += tokens_for_reply
     return total, "estimated.tiktoken_chat"
 
