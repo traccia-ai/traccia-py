@@ -79,3 +79,25 @@ def test_build_lists_removed_cache_rate_and_keeps_snapshot_sparse(tmp_path):
     assert "cached_prompt" not in json.loads(output.read_text())["models"][model]
     assert not module.build(url=source.as_uri(), output=output, summary=summary)
     assert "Models with a changed price (any field): 0" in summary.read_text()
+
+
+def test_big_table_prioritizes_nonzero_changes_and_reports_omitted_rows():
+    summarize = _load_module().summarize
+    previous = {
+        f"a-{i:03d}": {"prompt": 0.001, "completion": 0.002}
+        for i in range(105)
+    }
+    previous["z-model"] = {"prompt": 0.001, "completion": 0.002}
+
+    current = {
+        f"a-{i:03d}": {"prompt": 0.001, "completion": 0.002, "cached_prompt": 0.0001}
+        for i in range(105)
+    }
+    current["z-model"] = {"prompt": 0.002, "completion": 0.002}
+
+    result = summarize(current, previous, "https://example/prices.json", [])
+    rows = [line for line in result.splitlines() if line.startswith("| `")]
+    assert len(rows) == 100
+    assert rows[0] == "| `z-model` | prompt | 0.001 | 0.002 |"
+    assert rows[1] == "| `a-000` | cached_prompt | 0.0 | 0.0001 |"
+    assert "… and 6 more rows omitted." in result

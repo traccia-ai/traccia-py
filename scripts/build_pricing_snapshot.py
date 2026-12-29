@@ -46,6 +46,7 @@ LITELLM_FILE = "model_prices_and_context_window.json"
 SNAPSHOT_PATH = REPO_ROOT / "data" / "pricing_snapshot.json"
 
 BIG_CHANGE = 0.5  # list price changes above 50% in the summary
+BIG_ROW_LIMIT = 100  # cap rows in the PR summary table
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -85,7 +86,7 @@ def summarize(models: dict, previous: dict, source_url: str, kept: list) -> str:
     """Markdown summary of what changed (used as the pull request body)."""
     added = sorted(set(models) - set(previous))
     removed = sorted(set(previous) - set(models))
-    changed, big = [], []
+    changed, big_nonzero, big_zero = [], [], []
     for name in sorted(set(models) & set(previous)):
         old_rates, new_rates = cost_fields(previous[name]), cost_fields(models[name])
         for field in sorted(set(old_rates) | set(new_rates)):
@@ -94,8 +95,11 @@ def summarize(models: dict, previous: dict, source_url: str, kept: list) -> str:
                 continue
             changed.append(name)
             # A price going to or from zero is always worth a look.
-            if not old or not new or abs(new - old) / old > BIG_CHANGE:
-                big.append(f"| `{name}` | {field} | {old} | {new} |")
+            if not old or not new:
+                big_zero.append(f"| `{name}` | {field} | {old} | {new} |")
+            elif abs(new - old) / old > BIG_CHANGE:
+                big_nonzero.append(f"| `{name}` | {field} | {old} | {new} |")
+    big = big_nonzero + big_zero
     lines = [
         f"Source: {source_url}",
         "",
@@ -109,7 +113,10 @@ def summarize(models: dict, previous: dict, source_url: str, kept: list) -> str:
                      f"{', '.join(f'`{m}`' for m in removed[:50])}{' …' if len(removed) > 50 else ''}")
     if big:
         lines += ["", f"Price changes over {int(BIG_CHANGE * 100)}% or to/from zero (check these):", "",
-                  "| Model | Field | Old (per 1K) | New (per 1K) |", "|---|---|---|---|", *big[:100]]
+                  "| Model | Field | Old (per 1K) | New (per 1K) |", "|---|---|---|---|", *big[:BIG_ROW_LIMIT]]
+        omitted = len(big) - BIG_ROW_LIMIT
+        if omitted > 0:
+            lines += ["", f"… and {omitted} more rows omitted."]
     return "\n".join(lines) + "\n"
 
 
