@@ -36,6 +36,9 @@ def record_counter(name: str, value: int = 1, attributes: Optional[Dict[str, Any
     if _global_recorder is None:
         return
     
+    if hasattr(_global_recorder, "should_record") and not _global_recorder.should_record():
+        return
+
     # Get the meter from the recorder's metrics dict (if available)
     # For custom metrics, we need access to the meter
     # We'll add a custom_metrics dict to the recorder that holds custom metric instances
@@ -75,6 +78,9 @@ def record_histogram(name: str, value: float, attributes: Optional[Dict[str, Any
     if _global_recorder is None:
         return
     
+    if hasattr(_global_recorder, "should_record") and not _global_recorder.should_record():
+        return
+
     if not hasattr(_global_recorder, '_custom_histograms'):
         _global_recorder._custom_histograms = {}
     
