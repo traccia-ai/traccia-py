@@ -755,3 +755,72 @@ def test_calling_init_again_keeps_the_rejection_barrier(traccia, initialized, la
     traccia.check = _response(200, _decision(fail_mode="open", fail_mode_version=10))
     assert _checked()["id"] == "dec"                           # a check sent after it is answered normally
     assert fail_mode.customer_mode(IDENT) == "open"
+
+
+@pytest.mark.parametrize("source", ["argument", "file"])
+def test_invalid_mode_preserves_previous_settings(tmp_path, monkeypatch, source):
+    monkeypatch.setattr(gov_config, "status_check_endpoint", "original")
+    monkeypatch.setattr(gov_config, "post_block_endpoint", "original-block")
+    monkeypatch.setattr(gov_config, "status_cache_ttl_seconds", 17)
+    monkeypatch.setattr(gov_config, "policy_fail_mode", "closed")
+    fail_mode.note_answer(IDENT, {"fail_mode": "open", "fail_mode_version": 5}, 0.0)
+    config = tmp_path / "traccia.toml"
+    config.write_text(
+        '[governance]\nstatus_check_endpoint = "replacement"\n'
+        'post_block_endpoint = "replacement-block"\n'
+        'status_cache_ttl_seconds = 99\n'
+        + ('policy_fail_mode = "invalid"\n' if source == "file" else 'policy_fail_mode = "open"\n')
+    )
+
+    with pytest.raises(ValueError, match="policy_fail_mode"):
+        configure_governance(
+            config_file=str(config),
+            policy_fail_mode="invalid" if source == "argument" else None,
+        )
+
+    assert fail_mode.customer_mode(IDENT) == "open"
+    assert gov_config.status_check_endpoint == "original"
+    assert gov_config.post_block_endpoint == "original-block"
+    assert gov_config.status_cache_ttl_seconds == 17
+    assert gov_config.policy_fail_mode == "closed"
+
+
+def test_explicit_mode_overrides_invalid_file_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(gov_config, "policy_fail_mode", "closed")
+    config = tmp_path / "traccia.toml"
+    config.write_text('[governance]\npolicy_fail_mode = "invalid"\n')
+    fail_mode.note_answer(IDENT, {"fail_mode": "open", "fail_mode_version": 5}, 0.0)
+
+    configure_governance(config_file=str(config), policy_fail_mode="open")
+
+    assert gov_config.policy_fail_mode == "open"
+    assert fail_mode.customer_mode(IDENT) is None
+
+
+def test_invalid_cache_duration_leaves_both_endpoints_intact(tmp_path, monkeypatch):
+    monkeypatch.setattr(gov_config, "status_check_endpoint", "original")
+    monkeypatch.setattr(gov_config, "post_block_endpoint", "original-block")
+    monkeypatch.setattr(gov_config, "status_cache_ttl_seconds", 17)
+    monkeypatch.setattr(gov_config, "policy_fail_mode", "closed")
+    fail_mode.note_answer(IDENT, {"fail_mode": "open", "fail_mode_version": 5}, 0.0)
+    config = tmp_path / "traccia.toml"
+    config.write_text(
+        '[governance]\nstatus_cache_ttl_seconds = "invalid"\n'
+        'post_block_endpoint = "new-block"\npolicy_fail_mode = "open"\n'
+    )
+
+    with pytest.raises(ValueError):
+        configure_governance(config_file=str(config), status_check_endpoint="new")
+
+    assert gov_config.status_check_endpoint == "original"
+    assert gov_config.post_block_endpoint == "original-block"
+    assert gov_config.status_cache_ttl_seconds == 17
+    assert gov_config.policy_fail_mode == "closed"
+    assert fail_mode.customer_mode(IDENT) == "open"
+
+    configure_governance(config_file=str(config), status_check_endpoint="new", status_cache_ttl_seconds=0)
+    assert gov_config.status_check_endpoint == "new"
+    assert gov_config.post_block_endpoint == "new-block"
+    assert gov_config.status_cache_ttl_seconds == 0
+    assert gov_config.policy_fail_mode == "open"
+    assert fail_mode.customer_mode(IDENT) is None

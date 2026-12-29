@@ -229,11 +229,10 @@ def govern(
         wrapper.__wrapped__ = observed_func
         return wrapper
 
+    local = _local_fail_mode(fail_open, policy_fail_mode)
     if callable(agent_id):
         func = agent_id
         agent_id = None
-        local = None
         return decorator(func)
 
-    local = _local_fail_mode(fail_open, policy_fail_mode)
     return decorator
