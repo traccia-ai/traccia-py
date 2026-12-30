@@ -556,9 +556,9 @@ def patch_openai_responses() -> bool:
         output_tokens_val = None
         if usage:
             span.set_attribute("llm.usage.source", "provider_usage")
-            input_tokens = getattr(usage, "input_tokens", None) or (usage.get("input_tokens") if isinstance(usage, dict) else None)
-            output_tokens = getattr(usage, "output_tokens", None) or (usage.get("output_tokens") if isinstance(usage, dict) else None)
-            total_tokens = getattr(usage, "total_tokens", None) or (usage.get("total_tokens") if isinstance(usage, dict) else None)
+            input_tokens = _field(usage, "input_tokens")
+            output_tokens = _field(usage, "output_tokens")
+            total_tokens = _field(usage, "total_tokens")
 
             if input_tokens is not None:
                 span.set_attribute("llm.usage.prompt_tokens", input_tokens)
