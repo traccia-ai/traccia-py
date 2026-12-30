@@ -30,7 +30,7 @@ class PromptCache:
         self.ttl_seconds = ttl_seconds
         self._entries: Dict[CacheKey, CacheEntry] = {}
         self._lock = threading.Lock()
-        self._refreshing: set = set()
+        self._refreshing: dict[CacheKey, object] = {}
 
     def clear(self) -> None:
         with self._lock:
@@ -61,18 +61,20 @@ class PromptCache:
     def set(self, key: CacheKey, payload: Dict[str, Any], *, etag: Optional[str] = None) -> None:
         with self._lock:
             self._entries[key] = CacheEntry(payload=payload, fetched_at=time.time(), etag=etag)
+            # This write supersedes any background refresh still in flight.
+            self._refreshing.pop(key, None)
 
     def begin_refresh(self, key: CacheKey) -> bool:
         """Return True if this caller should perform the background refresh."""
         with self._lock:
             if key in self._refreshing:
                 return False
-            self._refreshing.add(key)
+            self._refreshing[key] = object()
             return True
 
     def end_refresh(self, key: CacheKey) -> None:
         with self._lock:
-            self._refreshing.discard(key)
+            self._refreshing.pop(key, None)
 
     def stale_while_revalidate(
         self,
@@ -80,16 +82,26 @@ class PromptCache:
         fetch: Callable[[], Tuple[Dict[str, Any], Optional[str]]],
     ) -> None:
         """Kick a daemon thread to refresh; on failure keep last good."""
-        if not self.begin_refresh(key):
-            return
+        token = object()
+        with self._lock:
+            if key in self._refreshing:
+                return
+            self._refreshing[key] = token
 
         def _run() -> None:
             try:
                 payload, etag = fetch()
-                self.set(key, payload, etag=etag)
+                with self._lock:
+                    # clear() or a newer synchronous write invalidates this refresh.
+                    if self._refreshing.get(key) is token:
+                        self._entries[key] = CacheEntry(
+                            payload=payload, fetched_at=time.time(), etag=etag
+                        )
             except Exception as exc:
                 logger.warning("prompt_stale_served: background refresh failed for %s: %s", key, exc)
             finally:
-                self.end_refresh(key)
+                with self._lock:
+                    if self._refreshing.get(key) is token:
+                        del self._refreshing[key]
 
         threading.Thread(target=_run, name="traccia-prompt-swr", daemon=True).start()
