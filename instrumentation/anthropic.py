@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Any, Dict, Optional
+from traccia.instrumentation import gateway
 from traccia.tracer.span import SpanStatus
 
 _patched = False
@@ -139,6 +140,18 @@ def _completion_text(resp: Any) -> Optional[str]:
     return "".join(parts) or None
 
 
+def _reply_attributes(resp) -> Dict[str, Any]:
+    """The stop reason and completion text a messages span records from *resp*."""
+    attributes: Dict[str, Any] = {}
+    stop_reason = _safe_get(resp, "stop_reason")
+    if stop_reason:
+        attributes["llm.stop_reason"] = stop_reason
+    completion = _completion_text(resp)
+    if completion:
+        attributes["llm.completion"] = completion[:4096]
+    return attributes
+
+
 def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> None:
     # The SDK returns a typed Message whose Usage is not subscriptable; read both
     # typed and dict responses through _safe_get.
@@ -159,12 +172,8 @@ def _record_response(span, resp, model, t0, decision, settle=_settle_now) -> Non
             if f"llm.usage.{alias}_tokens" not in span.attributes:
                 span.set_attribute(f"llm.usage.{alias}_tokens", value)
             span.set_attribute(f"llm.usage.{alias}_source", "provider_usage")
-    stop_reason = _safe_get(resp, "stop_reason")
-    if stop_reason:
-        span.set_attribute("llm.stop_reason", stop_reason)
-    completion = _completion_text(resp)
-    if completion:
-        span.set_attribute("llm.completion", completion[:4096])
+    for key, value in _reply_attributes(resp).items():
+        span.set_attribute(key, value)
 
     # Record metrics
     duration_val = time.perf_counter() - t0
@@ -206,6 +215,10 @@ def _span_attributes(model) -> Dict[str, Any]:
 
 def _wrap_sync(create_fn):
     def wrapped_create(self, *args, **kwargs):
+        if gateway.is_gateway_call(self):  # the gateway records and checks it
+            return gateway.send(
+                self, create_fn, (self, *args), kwargs, lambda: _span_attributes(kwargs.get("model")), _reply_attributes
+            )
         model = kwargs.get("model")
         t0 = time.perf_counter()
         with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(model)) as span:
@@ -232,6 +245,10 @@ def _wrap_sync(create_fn):
 
 def _wrap_async(create_fn):
     async def wrapped_create(self, *args, **kwargs):
+        if gateway.is_gateway_call(self):  # the gateway records and checks it
+            return await gateway.send_async(
+                self, create_fn, (self, *args), kwargs, lambda: _span_attributes(kwargs.get("model")), _reply_attributes
+            )
         model = kwargs.get("model")
         t0 = time.perf_counter()
         with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(model)) as span:
