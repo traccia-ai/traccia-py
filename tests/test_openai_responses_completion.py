@@ -222,6 +222,20 @@ def test_responses_completion_and_finish_reason(
     assert attributes["llm.usage.total_tokens"] == 17
 
 
+@pytest.mark.parametrize("input_tokens", [12, 0])
+def test_responses_preserves_zero_usage(traced: InMemorySpanExporter, input_tokens: int) -> None:
+    body = _body([], status="incomplete", incomplete_reason="content_filter")
+    body["usage"].update(input_tokens=input_tokens, output_tokens=0, total_tokens=input_tokens)
+    response = _call(body)
+    attributes = _only_span(traced)
+
+    assert response.usage.output_tokens == 0
+    assert attributes["llm.usage.output_tokens"] == attributes["llm.usage.completion_tokens"] == 0
+    assert attributes["llm.usage.input_tokens"] == attributes["llm.usage.prompt_tokens"] == input_tokens
+    assert attributes["llm.usage.total_tokens"] == input_tokens
+    assert attributes["llm.usage.completion_source"] == "provider_usage"
+
+
 _CLIENT_TOOL_ITEMS = {
     "function_call": _FUNCTION_CALL,
     "custom_tool_call": {
