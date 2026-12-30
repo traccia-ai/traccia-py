@@ -206,8 +206,13 @@ def _annotate_score_span(span: Any, scored: Dict[str, Any]) -> None:
             if scored.get("cost_usd") is not None:
                 span.set_attribute("llm.cost.usd", float(scored["cost_usd"]))
             usage = scored.get("usage") if isinstance(scored.get("usage"), dict) else {}
-            prompt_t = usage.get("prompt_tokens") or usage.get("input_tokens")
-            completion_t = usage.get("completion_tokens") or usage.get("output_tokens")
+            # Pick the first reported count; a reported 0 is a real count, not a missing one.
+            prompt_t = usage.get("prompt_tokens")
+            if prompt_t is None:
+                prompt_t = usage.get("input_tokens")
+            completion_t = usage.get("completion_tokens")
+            if completion_t is None:
+                completion_t = usage.get("output_tokens")
             if prompt_t is not None:
                 span.set_attribute("llm.usage.prompt_tokens", int(prompt_t))
                 span.set_attribute("gen_ai.usage.input_tokens", int(prompt_t))
