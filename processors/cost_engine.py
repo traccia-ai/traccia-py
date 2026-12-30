@@ -14,7 +14,7 @@ from __future__ import annotations
 import importlib.resources
 import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from traccia.pricing_matcher import (
     PriceMatch,
@@ -22,7 +22,7 @@ from traccia.pricing_matcher import (
     _name,
     _provider,
     _vendor_providers,
-    base_name,
+    candidate_keys,
     match_model,
 )
 
@@ -88,23 +88,6 @@ DEFAULT_PRICING = BUNDLED_PRICING
 # the user's price for that model name, so it wins over the vendor's bundled entries.
 OVERRIDE_FLAG = "_override"
 
-# The last table indexed for overrides: (table, its size, base name -> keys).
-_override_index: Tuple[Any, int, Dict[str, List[str]]] = (None, 0, {})
-
-
-def _override_keys(table: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
-    global _override_index
-    cached, size, index = _override_index
-    if cached is table and size == len(table):
-        return index
-    index = {}
-    for key, entry in table.items():
-        if isinstance(entry, dict) and entry.get(OVERRIDE_FLAG):
-            index.setdefault(base_name(key), []).append(key)
-    _override_index = (table, len(table), index)
-    return index
-
-
 def _override_fits(key: str, entry: Any, model: str, families: tuple) -> bool:
     """Whether an override can be for the vendor's *model*. An explicit _provider/provider
     must be in the vendor's provider family. Otherwise the key's path (it may be the model's
@@ -127,11 +110,13 @@ def _match(model: str, table: Dict[str, Dict[str, Any]], vendor: Optional[str] =
     families = _vendor_providers(vendor)
     if families and model and str(model).strip():
         model = str(model)
-        keys = [
-            k
-            for k in _override_keys(table).get(base_name(model), [])
-            if _override_fits(k, table[k], model, families)
-        ]
+        # Reuse the matcher's name index, but check override flags on the current
+        # entries. A caller can change a flag without changing the table size.
+        keys = []
+        for key in candidate_keys(model, table):
+            entry = table.get(key)
+            if isinstance(entry, dict) and entry.get(OVERRIDE_FLAG) and _override_fits(key, entry, model, families):
+                keys.append(key)
         if keys:
             wanted = _name(model)
             key = min(keys, key=lambda k: (k != model, _name(k) != wanted, len(k), k))
