@@ -28,7 +28,17 @@ def json_safe(value: Any, depth: int = 0) -> Any:
         return "<…>"
     if isinstance(value, dict):
         return {
-            k if k is None or isinstance(k, (str, int, float)) else f"<{type(k).__name__}>": json_safe(v, depth + 1)
+            (
+                "NaN"
+                if isinstance(k, float) and math.isnan(k)
+                else "-Infinity"
+                if isinstance(k, float) and k < 0 and math.isinf(k)
+                else "Infinity"
+                if isinstance(k, float) and math.isinf(k)
+                else k
+                if k is None or isinstance(k, (str, int, float))
+                else f"<{type(k).__name__}>"
+            ): json_safe(v, depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple, set, frozenset)):
