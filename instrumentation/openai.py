@@ -526,6 +526,19 @@ def patch_openai_responses() -> bool:
     def _responses_attributes(args, kwargs):
         model = kwargs.get("model") or _safe_get(args, "0.model", None)
         input_slim, prompt_text = _extract_responses_input(kwargs, args)
+        instructions = kwargs.get("instructions")
+        if isinstance(instructions, str) and instructions:
+            # The Responses API inserts instructions as a system message before the input.
+            user_prompt = prompt_text
+            input_data = kwargs.get("input")
+            if input_data is None and len(args) >= 2:
+                input_data = args[1]
+            if user_prompt and isinstance(input_data, str):
+                user_prompt = f"user: {user_prompt}"
+            prompt_text = f"system: {instructions}"
+            if user_prompt:
+                prompt_text += "\n" + user_prompt
+            input_slim = [{"role": "system", "content": instructions}] + (input_slim or [])
 
         attributes: Dict[str, Any] = {
             "llm.vendor": "openai",
