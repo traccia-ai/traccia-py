@@ -106,9 +106,13 @@ class PromptCache:
 
         try:
             threading.Thread(target=_run, name="traccia-prompt-swr", daemon=True).start()
-        except Exception:
+        except Exception as exc:
             # _run never runs, so its finally cannot release the guard.
             with self._lock:
                 if self._refreshing.get(key) is token:
                     del self._refreshing[key]
-            raise
+            logger.warning(
+                "prompt_stale_served: background refresh failed to start for %s: %s",
+                key,
+                exc,
+            )

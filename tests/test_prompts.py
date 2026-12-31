@@ -147,17 +147,78 @@ def test_swr_serves_stale_then_refreshes():
     assert third.is_stale is False
 
 
-def test_swr_guard_released_when_background_thread_cannot_start():
+def test_swr_guard_released_when_background_thread_cannot_start(caplog):
     from traccia.prompts.cache import PromptCache
 
     cache = PromptCache()
     key = cache.make_key("p", label="production", version=None)
-    with patch("traccia.prompts.cache.threading.Thread") as thread_cls:
-        thread_cls.return_value.start.side_effect = RuntimeError("can't start new thread")
-        with pytest.raises(RuntimeError, match="can't start new thread"):
+    with caplog.at_level("WARNING", logger="traccia.prompts"):
+        with patch("traccia.prompts.cache.threading.Thread") as thread_cls:
+            thread_cls.return_value.start.side_effect = RuntimeError("can't start new thread")
             cache.stale_while_revalidate(key, lambda: ({}, None))
     assert not cache._refreshing
     assert cache.begin_refresh(key) is True
+    assert "background refresh failed to start" in caplog.text
+
+
+def test_load_prompt_returns_stale_cache_when_swr_thread_cannot_start(caplog):
+    payloads = [
+        {
+            "name": "p",
+            "type": "text",
+            "version": 1,
+            "version_id": "a",
+            "label": "production",
+            "body": {"text": "v1"},
+        },
+        {
+            "name": "p",
+            "type": "text",
+            "version": 2,
+            "version_id": "b",
+            "label": "production",
+            "body": {"text": "v2"},
+        },
+    ]
+    idx = {"i": 0}
+
+    def fake_fetch(name, **kwargs):
+        i = min(idx["i"], len(payloads) - 1)
+        idx["i"] += 1
+        return payloads[i], None
+
+    prompts_mod._set_fetch_impl_for_tests(fake_fetch)
+    configure_prompts(cache_ttl_s=0.05)
+    first = load_prompt("p")
+    assert first.version == 1
+    time.sleep(0.06)
+
+    with caplog.at_level("WARNING", logger="traccia.prompts"):
+        with patch("traccia.prompts.cache.threading.Thread") as thread_cls:
+            thread_cls.return_value.start.side_effect = RuntimeError("can't start new thread")
+            second = load_prompt("p")
+            third = load_prompt("p")
+
+    assert second.version == 1 and second.is_stale is True
+    assert third.version == 1 and third.is_stale is True
+    assert not prompts_mod._cache._refreshing
+    assert "background refresh failed to start" in caplog.text
+
+    # Once threads can start again, a subsequent stale load refreshes normally.
+    fourth = load_prompt("p")
+    assert fourth.version == 1 and fourth.is_stale is True
+    configure_prompts(cache_ttl_s=60)
+    deadline = time.time() + 2
+    refreshed = fourth
+    while time.time() < deadline:
+        time.sleep(0.05)
+        refreshed = load_prompt("p")
+        if refreshed.version == 2:
+            break
+    else:
+        pytest.fail("SWR did not recover after thread start failure")
+    assert refreshed.version == 2
+    assert refreshed.is_stale is False
 
 
 def test_fallback_and_is_fallback():
