@@ -147,6 +147,19 @@ def test_swr_serves_stale_then_refreshes():
     assert third.is_stale is False
 
 
+def test_swr_guard_released_when_background_thread_cannot_start():
+    from traccia.prompts.cache import PromptCache
+
+    cache = PromptCache()
+    key = cache.make_key("p", label="production", version=None)
+    with patch("traccia.prompts.cache.threading.Thread") as thread_cls:
+        thread_cls.return_value.start.side_effect = RuntimeError("can't start new thread")
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            cache.stale_while_revalidate(key, lambda: ({}, None))
+    assert not cache._refreshing
+    assert cache.begin_refresh(key) is True
+
+
 def test_fallback_and_is_fallback():
     def boom(name, **kwargs):
         raise PromptFetchError("down")

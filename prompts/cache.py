@@ -104,4 +104,11 @@ class PromptCache:
                     if self._refreshing.get(key) is token:
                         del self._refreshing[key]
 
-        threading.Thread(target=_run, name="traccia-prompt-swr", daemon=True).start()
+        try:
+            threading.Thread(target=_run, name="traccia-prompt-swr", daemon=True).start()
+        except Exception:
+            # _run never runs, so its finally cannot release the guard.
+            with self._lock:
+                if self._refreshing.get(key) is token:
+                    del self._refreshing[key]
+            raise
