@@ -21,7 +21,15 @@ def _normalize_text(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
     if isinstance(value, (dict, list)):
-        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+        try:
+            return json.dumps(value, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            # Values such as datetimes, or dicts with non-string keys, are not JSON
+            # serializable. Fall back to default=str so scoring compares them instead of raising.
+            try:
+                return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                return str(value).strip()
     return str(value).strip()
 
 
