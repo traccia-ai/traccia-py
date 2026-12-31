@@ -106,9 +106,17 @@ def score_contains(*, output: Any, expected: Any, config: Optional[Dict[str, Any
     }
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
 def score_json_valid(*, output: Any, expected: Any = None, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     _ = expected, config
     if isinstance(output, (dict, list)):
+        try:
+            json.dumps(output, allow_nan=False)
+        except (TypeError, ValueError):
+            return {"name": "json_valid", "passed": False, "reason": "not_json", "score": 0.0}
         return {"name": "json_valid", "passed": True, "reason": None, "score": 1.0}
     if not isinstance(output, str):
         return {"name": "json_valid", "passed": False, "reason": "not_json", "score": 0.0}
@@ -116,8 +124,8 @@ def score_json_valid(*, output: Any, expected: Any = None, config: Optional[Dict
     if not text:
         return {"name": "json_valid", "passed": False, "reason": "empty", "score": 0.0}
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError):
         return {"name": "json_valid", "passed": False, "reason": "parse_error", "score": 0.0}
     if not isinstance(parsed, (dict, list)):
         return {"name": "json_valid", "passed": False, "reason": "not_object_or_array", "score": 0.0}
