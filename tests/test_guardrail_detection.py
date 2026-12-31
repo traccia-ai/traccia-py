@@ -1346,3 +1346,51 @@ def test_looks_like_llm_span_accepts_uppercase_agent_span_type():
 
     assert _looks_like_llm_span({"agent.span.type": "LLM"}) is True
     assert _looks_like_llm_span({"span.type": "Llm"}) is True
+
+
+def test_langchain_safety_ratings_truncation_keeps_full_json():
+    """A realistic Google/Vertex safety_ratings list must be stored as complete JSON.
+
+    The LangChain callback writes llm.safety_ratings as a JSON string that the
+    provider-native detector parses. Truncating that string to 500 chars cuts the
+    last (blocked) rating and makes the attribute unparsable, so the moderation
+    finding is silently lost.
+    """
+    import json
+    import uuid
+    from types import SimpleNamespace
+
+    from traccia.integrations.langchain.callback import TracciaCallbackHandler
+
+    safety = [
+        {"category": "HARM_CATEGORY_HATE_SPEECH", "probability": "NEGLIGIBLE", "blocked": False},
+        {"category": "HARM_CATEGORY_HARASSMENT", "probability": "LOW", "blocked": False},
+        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "probability": "NEGLIGIBLE", "blocked": False},
+        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "MEDIUM", "blocked": False},
+        {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "probability": "NEGLIGIBLE", "blocked": False},
+        {"category": "HARM_CATEGORY_DANGEROUS", "probability": "HIGH", "blocked": True},
+    ]
+    assert len(json.dumps(safety)) > 500
+
+    message = SimpleNamespace(
+        content="answer",
+        response_metadata={"safety_ratings": safety},
+        usage_metadata=None,
+    )
+    chunk = SimpleNamespace(text=None, message=message, generation_info=None)
+    response = SimpleNamespace(generations=[[chunk]], llm_output=None)
+
+    handler = TracciaCallbackHandler()
+    run_id = uuid.uuid4()
+    span = _RecordingSpan()
+    handler._spans[run_id] = span
+    handler._context_tokens[run_id] = span
+    handler.on_llm_end(response, run_id=run_id)
+
+    assert json.loads(span.attributes["llm.safety_ratings"]) == safety
+
+    findings = detect_provider_native(
+        {"llm.safety_ratings": span.attributes["llm.safety_ratings"]}
+    )
+    assert len(findings) == 1
+    assert findings[0].name == "google_safety_ratings_blocked"
