@@ -83,13 +83,17 @@ def compile_body(
         extras = [k for k in variables.keys() if k not in used]
         return {"text": text}, extras
 
+    all_required = list(required)
+    all_required += [n for n in extract_from_body(prompt_type, body) if n not in all_required]
+    missing = [n for n in all_required if n not in variables or variables[n] is None]
+    if missing:
+        raise CompileError(f"Missing required variables: {', '.join(missing)}")
+
     messages_out: List[Dict[str, Any]] = []
-    req_once: Optional[Sequence[str]] = required
     for msg in body.get("messages") or []:
         if not isinstance(msg, dict):
             continue
-        content, _ = compile_string(str(msg.get("content") or ""), variables, required=req_once)
-        req_once = None
+        content, _ = compile_string(str(msg.get("content") or ""), variables)
         messages_out.append({**msg, "content": content})
     extras = [k for k in variables.keys() if k not in used]
     return {"messages": messages_out}, extras
