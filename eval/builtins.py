@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 BUILTIN_SCORERS = frozenset({"exact_match", "contains", "json_valid"})
 
@@ -13,6 +13,42 @@ BUILTIN_SCORERS = frozenset({"exact_match", "contains", "json_valid"})
 def builtin_definition_hash(name: str) -> str:
     payload = '{"implementation_version":"1","type":"' + name + '"}'
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _json_key(key: Any) -> str:
+    """Convert a dictionary key to a string using the rules of the json module."""
+    if isinstance(key, str):
+        return key
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    if key is None:
+        return "null"
+    if isinstance(key, int):
+        return int.__repr__(key)
+    if isinstance(key, float):
+        return json.dumps(float(key))
+    return str(key)
+
+
+def _stringify_dict_keys(value: Any, seen: Optional[Set[int]] = None) -> Any:
+    """Recursively copy containers, converting dictionary keys to JSON strings."""
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    if seen is None:
+        seen = set()
+    ident = id(value)
+    if ident in seen:
+        raise ValueError("Circular reference detected")
+    seen.add(ident)
+    try:
+        if isinstance(value, dict):
+            return {
+                _json_key(key): _stringify_dict_keys(item, seen)
+                for key, item in value.items()
+            }
+        return [_stringify_dict_keys(item, seen) for item in value]
+    finally:
+        seen.remove(ident)
 
 
 def _normalize_text(value: Any) -> str:
@@ -29,7 +65,17 @@ def _normalize_text(value: Any) -> str:
             try:
                 return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
             except (TypeError, ValueError):
-                return str(value).strip()
+                # Mixed-type keys cannot be sorted directly. Stringify them first so
+                # equivalent dictionaries produce the same text regardless of order.
+                try:
+                    return json.dumps(
+                        _stringify_dict_keys(value),
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                except (TypeError, ValueError):
+                    return str(value).strip()
     return str(value).strip()
 
 
