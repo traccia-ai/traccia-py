@@ -10,6 +10,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from traccia.instrumentation import openai as instrumentation
 from traccia.processors.guardrail_detector import GuardrailDetectorProcessor
+from traccia.processors.redaction_processor import RedactionSpanProcessor
 from traccia.tracer.provider import TracerProvider
 
 
@@ -43,7 +44,9 @@ def test_safe_get_indexed_paths(value: Any, path: str, expected: Any) -> None:
     assert instrumentation._safe_get(value, path, "fallback") == expected
 
 
-@pytest.mark.parametrize("mode", ["text", "filtered", "tool_only", "empty"])
+@pytest.mark.parametrize(
+    "mode", ["text", "refusal", "both", "filtered", "tool_only", "empty"]
+)
 def test_sdk_chat_choice_attributes(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """Retain SDK choices through real HTTP decoding and OTel span export."""
     openai = pytest.importorskip("openai")
@@ -56,14 +59,18 @@ def test_sdk_chat_choice_attributes(monkeypatch: pytest.MonkeyPatch, mode: str) 
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
     provider.add_span_processor(GuardrailDetectorProcessor(heuristics_enabled=False))
+    if mode == "refusal":
+        provider.add_span_processor(RedactionSpanProcessor())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(traccia, "_global_tracer_provider", provider)
     monkeypatch.setattr(instrumentation, "_patched", False)
     monkeypatch.setattr(Completions, "create", Completions.create)
     assert instrumentation.patch_openai()
-    content = "Fixture response" if mode == "text" else None
+    content = "Fixture response" if mode in ("text", "both") else None
     finish = {
         "text": "stop",
+        "refusal": "stop",
+        "both": "stop",
         "filtered": "content_filter",
         "tool_only": "tool_calls",
         "empty": None,
@@ -74,6 +81,8 @@ def test_sdk_chat_choice_attributes(monkeypatch: pytest.MonkeyPatch, mode: str) 
         requests.append(request)
         assert request.url.path == "/v1/chat/completions"
         message = {"role": "assistant", "content": content}
+        if mode in ("refusal", "both"):
+            message["refusal"] = "I can't help with that, jane@example.com"
         if mode == "tool_only":
             message["tool_calls"] = [
                 {
@@ -119,7 +128,14 @@ def test_sdk_chat_choice_attributes(monkeypatch: pytest.MonkeyPatch, mode: str) 
         spans = exporter.get_finished_spans()
         assert len(spans) == 1
         attributes = spans[0].attributes
-        assert attributes.get("llm.completion") == content
+        if mode == "refusal":
+            assert (
+                attributes["llm.completion"]
+                == "I can't help with that, [REDACTED_EMAIL]"
+            )
+            assert "jane@example.com" not in str(attributes)
+        else:
+            assert attributes.get("llm.completion") == content
         assert attributes.get("llm.finish_reason") == finish
         assert attributes["llm.usage.prompt_tokens"] == 12
         assert attributes["llm.usage.completion_tokens"] == 5
