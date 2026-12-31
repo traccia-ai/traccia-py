@@ -98,7 +98,8 @@ class AgentEnrichmentProcessor(SpanProcessor):
             agent_id = self.single_agent_id
         # Try using tracer instrumentation scope as a fallback id
         if not agent_id and getattr(span, "tracer", None) is not None:
-            agent_id = getattr(span.tracer, "instrumentation_scope", None)
+            scope = getattr(span.tracer, "instrumentation_scope", None)
+            agent_id = getattr(scope, "name", None) or (scope if isinstance(scope, str) else None)
         # If still missing, skip enrichment
         if not agent_id:
             return

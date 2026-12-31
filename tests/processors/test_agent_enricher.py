@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import namedtuple
 from types import SimpleNamespace
 
 from traccia import runtime_config
@@ -21,6 +22,14 @@ class _FakeSpan:
 
     def set_attribute(self, key: str, value):
         self.attributes[key] = value
+
+
+class _ValidatingFakeSpan(_FakeSpan):
+    """Mirror OTel attribute validation: non-primitive values are dropped."""
+
+    def set_attribute(self, key: str, value):
+        if value is None or isinstance(value, (str, bool, int, float)):
+            super().set_attribute(key, value)
 
 
 def _clear_identity_env(monkeypatch):
@@ -107,3 +116,18 @@ def test_single_catalog_metadata_not_applied_to_different_agent_id(tmp_path, mon
     assert span.attributes["agent.name"] == "Init Name"
     assert "owner" not in span.attributes
     assert span.attributes["env"] == "production"
+
+
+def test_tracer_scope_object_falls_back_to_scope_name(tmp_path, monkeypatch):
+    config_path = tmp_path / "agent_config.json"
+    _clear_identity_env(monkeypatch)
+
+    processor = AgentEnrichmentProcessor(agent_config_path=str(config_path))
+    # OTel's InstrumentationScope is a hashable object carrying the scope name.
+    scope = namedtuple("InstrumentationScope", "name version")("openai", None)
+    span = _ValidatingFakeSpan({}, instrumentation_scope=scope)
+
+    processor.on_end(span)
+
+    assert span.attributes["agent.id"] == "openai"
+    assert span.attributes["agent.name"] == "openai"
