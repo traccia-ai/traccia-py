@@ -500,6 +500,19 @@ def patch_openai_responses() -> bool:
             slim = []
             parts = []
             for item in list(input_data)[:50]:
+                # Callers often append response.output to the next request's input.
+                if (
+                    not isinstance(item, dict)
+                    and getattr(item, "type", None) in (None, "message")
+                    and isinstance(getattr(item, "role", None), str)
+                ):
+                    content = getattr(item, "content", None)
+                    if isinstance(content, (list, tuple)):
+                        content = [
+                            {"type": _field(c, "type"), "text": _field(c, "text")}
+                            for c in content
+                        ]
+                    item = {"role": item.role, "content": content}
                 if isinstance(item, dict):
                     role = item.get("role", "user")
                     content_items = item.get("content", [])
