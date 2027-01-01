@@ -171,7 +171,7 @@ def redact_attributes(
         return {}
     fragments = list(DEFAULT_SENSITIVE_KEY_FRAGMENTS)
     if extra_key_fragments:
-        fragments.extend(extra_key_fragments)
+        fragments.extend(fragment.lower() for fragment in extra_key_fragments)
     out: Dict[str, Any] = {}
     for key, value in attrs.items():
         if _key_is_allowlisted(key):
