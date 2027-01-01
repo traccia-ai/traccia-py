@@ -79,6 +79,40 @@ def _reset_fetch_impl_for_tests() -> None:
     _fetch_impl = fetch_prompt_runtime
 
 
+def _validate_payload(payload: Any, name: str) -> LoadedPrompt:
+    """Validate a fetched prompt payload before it can enter the cache."""
+    if not isinstance(payload, Mapping):
+        raise PromptFetchError(
+            f"Invalid prompt payload for '{name}': expected object, got {type(payload).__name__}"
+        )
+    body = payload.get("body")
+    if body is not None and not isinstance(body, Mapping):
+        raise PromptFetchError(
+            f"Invalid prompt payload for '{name}': expected 'body' to be an object, got {type(body).__name__}"
+        )
+    model_config = payload.get("model_config")
+    if model_config is not None and not isinstance(model_config, Mapping):
+        raise PromptFetchError(
+            f"Invalid prompt payload for '{name}': expected 'model_config' to be an object, got {type(model_config).__name__}"
+        )
+    config = payload.get("config")
+    if not model_config and config is not None and not isinstance(config, Mapping):
+        raise PromptFetchError(
+            f"Invalid prompt payload for '{name}': expected 'config' to be an object, got {type(config).__name__}"
+        )
+    try:
+        prompt = LoadedPrompt.from_payload(payload, is_stale=False)
+    except Exception as exc:
+        raise PromptFetchError(f"Invalid prompt payload for '{name}': {exc}") from exc
+    if prompt.type == "chat":
+        messages = prompt.body.get("messages")
+        if messages is not None and not isinstance(messages, (list, tuple)):
+            raise PromptFetchError(
+                f"Invalid prompt payload for '{name}': expected 'body.messages' to be a list, got {type(messages).__name__}"
+            )
+    return prompt
+
+
 def load_prompt(
     name: str,
     *,
@@ -128,8 +162,14 @@ def load_prompt(
     if api_key:
         pinned = {"api_key": api_key, "prompt_api_base": base_url}
 
+    def _fetch_validated() -> Tuple[LoadedPrompt, Dict[str, Any], Optional[str]]:
+        payload, etag = _fetch_impl(name, label=resolved_label, version=version, **pinned)
+        prompt = _validate_payload(payload, name)
+        return prompt, payload, etag
+
     def do_fetch() -> Tuple[Dict[str, Any], Optional[str]]:
-        return _fetch_impl(name, label=resolved_label, version=version, **pinned)
+        _, payload, etag = _fetch_validated()
+        return payload, etag
 
     if not force_refresh:
         cached = _cache.get(key)
@@ -143,9 +183,9 @@ def load_prompt(
             return LoadedPrompt.from_payload(entry.payload, is_stale=True)
 
     try:
-        payload, etag = do_fetch()
+        prompt, payload, etag = _fetch_validated()
         _cache.set(key, payload, etag=etag)
-        return LoadedPrompt.from_payload(payload, is_stale=False)
+        return prompt
     except Exception as exc:
         cached = _cache.get(key)
         if cached is not None:
