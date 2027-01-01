@@ -402,7 +402,7 @@ class TracciaCallbackHandler(BaseCallbackHandler):
                         safety = resp_meta.get("safety_ratings")
                         if safety:
                             try:
-                                span.set_attribute("llm.safety_ratings", json.dumps(safety)[:500])
+                                span.set_attribute("llm.safety_ratings", json.dumps(safety))
                             except Exception:
                                 pass
     

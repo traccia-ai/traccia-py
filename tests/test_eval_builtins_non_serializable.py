@@ -157,6 +157,8 @@ def test_evaluate_platform_builtin_and_remote_outputs(monkeypatch, scorer):
 
     assert result.errors == []
     panel = result.rows[0]["panels"][0]
-    assert [s["passed"] for s in panel["scores"]] == [True, True, True]
+    # json_valid rejects datetime values, which are not valid JSON.
+    expected_passes = [False, scorer != "json_valid", True]
+    assert [s["passed"] for s in panel["scores"]] == expected_passes
     assert panel["output"] == str(output)
     assert remote_outputs == [str(output)]
