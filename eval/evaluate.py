@@ -392,6 +392,9 @@ def _snapshot_needs_refresh(token: Optional[str], *, margin: float = 300) -> boo
     return isinstance(exp, (int, float)) and float(exp) <= time.time() + margin
 
 
+_UNSET = object()
+
+
 def _run_scorer(
     spec: ScorerSpec,
     *,
@@ -400,7 +403,10 @@ def _run_scorer(
     provider_keys: Optional[Dict[str, str]],
     scorer_cache: Dict[str, Dict[str, Any]],
     cred: Dict[str, Any],
+    original_output: Any = _UNSET,
 ) -> Dict[str, Any]:
+    # Built-in scorers normalize the original task output themselves.
+    builtin_output = output if original_output is _UNSET else original_output
     if callable(spec) and not isinstance(spec, str):
         name = getattr(spec, "__name__", "scorer")
         try:
@@ -432,7 +438,7 @@ def _run_scorer(
     name = str(spec).strip()
     if name in BUILTIN_SCORERS:
         return run_builtin_scorer(
-            name, output=output, expected=row.get("expected_output")
+            name, output=builtin_output, expected=row.get("expected_output")
         )
 
     # Platform scorer by name/id
@@ -446,7 +452,7 @@ def _run_scorer(
     if stype in BUILTIN_SCORERS:
         scored = run_builtin_scorer(
             stype,
-            output=output,
+            output=builtin_output,
             expected=row.get("expected_output"),
             config=scorer.get("config") or {},
         )
@@ -671,11 +677,11 @@ def evaluate(
             try:
                 t0 = time.perf_counter()
                 _ensure_child_cost_processor()
-                output = _call_task(task, row)
+                original_output = _call_task(task, row)
                 child_costs = list(_task_child_costs.get() or [])
                 _task_child_costs.set(None)
                 cell["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-                output = _jsonable(output)
+                output = _jsonable(original_output)
                 cell["output"] = output
                 cell["error"] = None
                 scores = []
@@ -694,6 +700,7 @@ def evaluate(
                                 spec,
                                 row=row,
                                 output=output,
+                                original_output=original_output,
                                 provider_keys=provider_keys,
                                 scorer_cache=scorer_cache,
                                 cred=cred,
