@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import importlib
 import json
 
 import pytest
@@ -85,3 +86,77 @@ def test_circular_references_fall_back_to_string(kind):
         value.append(value)
     assert _normalize_text(value) == str(value).strip()
     assert run_builtin_scorer("exact_match", output=value, expected=value)["passed"]
+
+@pytest.mark.parametrize("scorer", ["exact_match", "contains"])
+@pytest.mark.parametrize("kind", ["dict", "list"])
+@pytest.mark.parametrize("matches", [True, False])
+def test_evaluate_scores_original_non_serializable_output(
+    monkeypatch, scorer, kind, matches
+):
+    evaluate_module = importlib.import_module("traccia.eval.evaluate")
+    monkeypatch.setattr(evaluate_module, "_ensure_eval_tracing", lambda **kwargs: False)
+    created = datetime.datetime(2020, 1, 1)
+    other = datetime.datetime(2021, 1, 1)
+    output = {"d": created} if kind == "dict" else [created]
+    actual_expected = created if matches else other
+    expected = {"d": actual_expected} if kind == "dict" else [actual_expected]
+    custom_outputs = []
+
+    def custom(*, output, **kwargs):
+        custom_outputs.append(output)
+        return True
+
+    result = evaluate_module.evaluate(
+        "non-serializable",
+        data=[{"input": {}, "expected": expected}],
+        task=lambda inp: output,
+        scorers=[scorer, custom],
+        persist=False,
+        progress=False,
+    )
+
+    assert result.errors == []
+    panel = result.rows[0]["panels"][0]
+    scored = panel["scores"][0]
+    assert scored["status"] == "judged"
+    assert scored["passed"] is matches
+    assert scored["score"] == (1.0 if matches else 0.0)
+    assert panel["output"] == str(output)
+    assert custom_outputs == [str(output)]
+    json.dumps(panel)
+
+@pytest.mark.parametrize("scorer", ["exact_match", "contains", "json_valid"])
+def test_evaluate_platform_builtin_and_remote_outputs(monkeypatch, scorer):
+    evaluate_module = importlib.import_module("traccia.eval.evaluate")
+    monkeypatch.setattr(evaluate_module, "_ensure_eval_tracing", lambda **kwargs: False)
+    output = {"d": datetime.datetime(2020, 1, 1)}
+
+    def fetch_scorer(name, **kwargs):
+        return {
+            "id": name,
+            "name": name,
+            "type": "llm_judge" if name == "remote" else scorer,
+        }
+
+    remote_outputs = []
+
+    def score_remote(**kwargs):
+        remote_outputs.append(kwargs["output"])
+        return {"status": "judged", "passed": True, "score": 1.0}
+
+    monkeypatch.setattr(evaluate_module.eval_client, "fetch_scorer", fetch_scorer)
+    monkeypatch.setattr(evaluate_module.eval_client, "score_remote", score_remote)
+    result = evaluate_module.evaluate(
+        "platform-builtin",
+        data=[{"input": {}, "expected": {"d": datetime.datetime(2020, 1, 1)}}],
+        task=lambda inp: output,
+        scorers=["json_valid", "platform-builtin", "remote"],
+        persist=False,
+        progress=False,
+    )
+
+    assert result.errors == []
+    panel = result.rows[0]["panels"][0]
+    assert [s["passed"] for s in panel["scores"]] == [True, True, True]
+    assert panel["output"] == str(output)
+    assert remote_outputs == [str(output)]
