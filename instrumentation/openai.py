@@ -300,6 +300,10 @@ def patch_openai() -> bool:
         if finish_reason:
             attributes["llm.finish_reason"] = finish_reason
         completion = _safe_get(resp, "choices.0.message.content")
+        if not completion:
+            refusal = _safe_get(resp, "choices.0.message.refusal")
+            if isinstance(refusal, str):
+                completion = refusal
         if completion:
             attributes["llm.completion"] = completion
         return attributes
