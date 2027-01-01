@@ -740,7 +740,7 @@ def evaluate(
                     pass
             except Exception as exc:  # noqa: BLE001
                 cell["output"] = ""
-                cell["error"] = str(exc)
+                cell["error"] = str(exc) or type(exc).__name__
                 cell["scores"] = []
                 cell["passed"] = False
                 try:
@@ -775,6 +775,7 @@ def evaluate(
             try:
                 row_out = fut.result()
             except Exception as exc:  # noqa: BLE001
+                error_text = str(exc) or type(exc).__name__
                 row_out = {
                     "item_id": str(items[idx]["id"]),
                     "input": items[idx].get("input"),
@@ -785,15 +786,15 @@ def evaluate(
                             "label": _panel_label(prompt=prompt),
                             "source": "evaluate",
                             "output": "",
-                            "error": str(exc),
+                            "error": error_text,
                             "scores": [],
                             "passed": False,
                         }
                     ],
-                    "_error": str(exc),
+                    "_error": error_text,
                 }
             results_by_index[idx] = row_out
-            if row_out.get("_error"):
+            if row_out.get("_error") is not None:
                 errors.append({"item_id": row_out["item_id"], "error": row_out["_error"]})
             completed += 1
             if progress:
