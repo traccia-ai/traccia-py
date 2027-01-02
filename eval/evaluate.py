@@ -6,6 +6,7 @@ import contextvars
 import inspect
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -317,6 +318,16 @@ def _cost_from_span(span: Any, child_costs: Optional[Sequence[Dict[str, Any]]] =
 
 def _normalize_score(raw: Any, *, default_name: str) -> Dict[str, Any]:
     builtin = default_name if default_name in BUILTIN_SCORERS else None
+    value = raw.get("score") if isinstance(raw, dict) else raw
+    if isinstance(value, float) and not math.isfinite(value):
+        return {
+            "name": default_name,
+            "scorer_name": default_name,
+            "status": "error",
+            "passed": None,
+            "score": None,
+            "reason": "non_finite_score",
+        }
     if isinstance(raw, dict):
         out = dict(raw)
         out["name"] = default_name
@@ -337,15 +348,6 @@ def _normalize_score(raw: Any, *, default_name: str) -> Dict[str, Any]:
         return out
     if isinstance(raw, (int, float)):
         score = float(raw)
-        if score != score or score in (float("inf"), float("-inf")):
-            return {
-                "name": default_name,
-                "scorer_name": default_name,
-                "status": "error",
-                "passed": None,
-                "score": None,
-                "reason": "non_finite_score",
-            }
         out = {
             "name": default_name,
             "scorer_name": default_name,
