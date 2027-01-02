@@ -68,6 +68,17 @@ RESPONSE = {
     "tools": [],
     "usage": {"input_tokens": 12, "output_tokens": 5, "total_tokens": 17},
 }
+RESPONSE_STREAM = b"".join(
+    b"event: " + kind.encode() + b"\ndata: " + json.dumps(event).encode() + b"\n\n"
+    for kind, event in (
+        ("response.created", {"type": "response.created", "sequence_number": 0,
+                              "response": {**RESPONSE, "status": "in_progress", "output": [], "usage": None}}),
+        ("response.output_text.delta", {"type": "response.output_text.delta", "sequence_number": 1,
+                                        "item_id": "msg-fixture", "output_index": 0, "content_index": 0,
+                                        "delta": "hi", "logprobs": []}),
+        ("response.completed", {"type": "response.completed", "sequence_number": 2, "response": RESPONSE}),
+    )
+)
 MESSAGE = {
     "id": "msg_fixture",
     "type": "message",
@@ -98,6 +109,8 @@ class Recorder:
                 return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=CHAT_STREAM)
             return httpx.Response(200, json=self.chat)
         if path.endswith("/responses"):
+            if b'"stream":true' in request.content.replace(b" ", b""):
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=RESPONSE_STREAM)
             return httpx.Response(200, json=RESPONSE)
         assert path.endswith("/v1/messages"), path
         return httpx.Response(200, json=self.message)
@@ -299,13 +312,79 @@ def test_anthropic_to_its_own_api_keeps_the_sdk_span_and_check(traced, checks) -
     assert checks[0] == "enforce"
 
 
-def test_responses_on_the_gateway_url_keep_the_sdk_span_and_check(traced, checks) -> None:
-    """The gateway proxies chat completions only, so a Responses call is still the SDK's to record."""
+def test_sync_openai_responses_through_the_gateway_are_left_to_the_gateway(traced, checks) -> None:
+    """The gateway proxies the Responses API too, so a Responses call is recorded and checked once, there."""
+    runtime_config.set_session_id("session-1")
     recorder = Recorder()
     with _openai(GATEWAY_OPENAI, recorder) as client:
+        with traccia.get_tracer("test").start_as_current_span("agent"):
+            result = client.responses.create(model="gpt-4o-mini", input="Fixture prompt")
+    assert result.output_text == "hi"
+    assert recorder.requests[0].url.path == "/openai/v1/responses"
+    _assert_sent_once_by_gateway(traced, recorder, checks)
+    assert _baggage(recorder.headers) == {"traccia_session_id": "session-1"}
+
+
+def test_streamed_openai_responses_through_the_gateway_are_left_to_the_gateway(traced, checks) -> None:
+    recorder = Recorder()
+    with _openai(GATEWAY_OPENAI, recorder) as client:
+        with traccia.get_tracer("test").start_as_current_span("agent"):
+            stream = client.responses.create(model="gpt-4o-mini", input="Fixture prompt", stream=True)
+            text = "".join(e.delta for e in stream if e.type == "response.output_text.delta")
+    assert text == "hi"
+    _assert_sent_once_by_gateway(traced, recorder, checks)
+
+
+def test_async_openai_responses_through_the_gateway_are_left_to_the_gateway(traced, checks) -> None:
+    recorder = Recorder()
+
+    async def go() -> Any:
+        async with openai.AsyncOpenAI(
+            api_key="fixture-key",
+            base_url=GATEWAY_OPENAI,
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(recorder)),
+        ) as client:
+            with traccia.get_tracer("test").start_as_current_span("agent"):
+                return await client.responses.create(model="gpt-4o-mini", input="Fixture prompt")
+
+    assert asyncio.run(go()).output_text == "hi"
+    _assert_sent_once_by_gateway(traced, recorder, checks)
+
+
+def test_responses_to_openai_itself_keep_the_sdk_span_and_check(traced, checks) -> None:
+    recorder = Recorder()
+    with _openai("https://api.openai.com/v1", recorder) as client:
         client.responses.create(model="gpt-4o-mini", input="Fixture prompt")
     assert [s.name for s in traced.get_finished_spans()] == ["llm.openai.responses"]
     assert checks[0] == "enforce"
+
+
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+def test_an_openai_responses_gateway_call_counts_towards_the_guardrail_summary(traced, guardrails, run_async) -> None:
+    def call(direct: bool) -> None:
+        base_url = "https://api.openai.com/v1" if direct else GATEWAY_OPENAI
+        recorder = Recorder()
+        if not run_async:
+            with _openai(base_url, recorder) as client:
+                client.responses.create(model="gpt-4o-mini", input="Fixture prompt")
+            return
+
+        async def go() -> None:
+            async with openai.AsyncOpenAI(
+                api_key="fixture-key",
+                base_url=base_url,
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(recorder)),
+            ) as client:
+                await client.responses.create(model="gpt-4o-mini", input="Fixture prompt")
+
+        asyncio.run(go())
+
+    direct, through_gateway = _direct_and_gateway(traced, call)
+    assert "calls_llm" in direct["capabilities_observed"]
+    assert direct["missing_categories"]
+    assert through_gateway == direct
 
 
 @pytest.mark.parametrize(

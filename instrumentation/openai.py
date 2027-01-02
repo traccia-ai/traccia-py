@@ -560,6 +560,20 @@ def patch_openai_responses() -> bool:
             attributes["llm.prompt"] = prompt_text[:2000]
         return model, attributes
 
+    def _responses_reply_attributes(resp) -> Dict[str, Any]:
+        """The completion text, finish reason and status a Responses span records from *resp*."""
+        attributes: Dict[str, Any] = {}
+        completion = _responses_completion(resp)
+        if completion:
+            attributes["llm.completion"] = completion[:2000]
+        finish_reason = _responses_finish_reason(resp)
+        if finish_reason:
+            attributes["llm.finish_reason"] = finish_reason
+        status = getattr(resp, "status", None) or _safe_get(resp, "status")
+        if status:
+            attributes["llm.response.status"] = str(status)
+        return attributes
+
     def _record_responses_response(span, resp, model, t0) -> Optional[float]:
         """Set the response attributes and metrics on *span*; return the call's cost."""
         # Extract response details
@@ -590,18 +604,8 @@ def patch_openai_responses() -> bool:
             if total_tokens is not None:
                 span.set_attribute("llm.usage.total_tokens", total_tokens)
 
-        # Extract completion text
-        completion = _responses_completion(resp)
-        if completion:
-            span.set_attribute("llm.completion", completion[:2000])
-        finish_reason = _responses_finish_reason(resp)
-        if finish_reason:
-            span.set_attribute("llm.finish_reason", finish_reason)
-
-        # Extract status
-        status = getattr(resp, "status", None) or _safe_get(resp, "status")
-        if status:
-            span.set_attribute("llm.response.status", str(status))
+        for key, value in _responses_reply_attributes(resp).items():
+            span.set_attribute(key, value)
 
         # Record metrics
         duration_val = time.perf_counter() - t0
@@ -624,6 +628,11 @@ def patch_openai_responses() -> bool:
             return create_fn
 
         async def wrapped_create(*args, **kwargs):
+            if args and gateway.is_gateway_call(args[0]):  # the gateway records and checks it
+                return await gateway.send_async(
+                    args[0], create_fn, args, kwargs,
+                    lambda: _responses_attributes(args, kwargs)[1], _responses_reply_attributes,
+                )
             tracer = _get_tracer("openai.responses")
             model, attributes = _responses_attributes(args, kwargs)
 
@@ -664,6 +673,11 @@ def patch_openai_responses() -> bool:
             return create_fn
 
         def wrapped_create(*args, **kwargs):
+            if args and gateway.is_gateway_call(args[0]):  # the gateway records and checks it
+                return gateway.send(
+                    args[0], create_fn, args, kwargs,
+                    lambda: _responses_attributes(args, kwargs)[1], _responses_reply_attributes,
+                )
             tracer = _get_tracer("openai.responses")
             model, attributes = _responses_attributes(args, kwargs)
 
