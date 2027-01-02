@@ -117,15 +117,20 @@ def _settle_in_background(target):
 
 
 def _completion_text(resp: Any) -> Optional[str]:
-    """Join the text blocks of an Anthropic Messages reply, or None when it has none.
-
-    Tool-use and thinking blocks are not reply text. Content may be SDK block
-    objects or dicts.
-    """
+    """Join the text blocks of an Anthropic Messages reply, or None when it has none."""
     try:
         content = _safe_get(resp, "content")
     except Exception:
         return None
+    return _content_text(content)
+
+
+def _content_text(content: Any) -> Optional[str]:
+    """The text of a message's content: the string itself, or its text blocks joined.
+
+    Tool-use, tool-result, thinking and image blocks are left out. Blocks may be SDK
+    objects or dicts.
+    """
     if isinstance(content, str):
         return content or None
     if not isinstance(content, (list, tuple)):
@@ -138,6 +143,25 @@ def _completion_text(resp: Any) -> Optional[str]:
         if isinstance(text, str) and text:
             parts.append(text)
     return "".join(parts) or None
+
+
+def _prompt_text(kwargs: Dict[str, Any]) -> Optional[str]:
+    """The request's system prompt and first 50 messages as "role: text" lines, or None.
+
+    An iterator is left unread: reading it here would leave no messages for the request.
+    """
+    lines = []
+    system = _content_text(kwargs.get("system"))
+    if system:
+        lines.append(f"system: {system}")
+    messages = kwargs.get("messages")
+    if isinstance(messages, (list, tuple)):
+        for message in messages[:50]:
+            text = _content_text(_safe_get(message, "content"))
+            if text:
+                role = _safe_get(message, "role")
+                lines.append(f"{role}: {text}" if role else text)
+    return "\n".join(lines) or None
 
 
 def _reply_attributes(resp) -> Dict[str, Any]:
@@ -206,10 +230,15 @@ def _record_error(span, exc, model, decision, settle=_settle_now) -> None:
         pass
 
 
-def _span_attributes(model) -> Dict[str, Any]:
+def _span_attributes(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     attributes: Dict[str, Any] = {"llm.vendor": "anthropic"}
+    model = kwargs.get("model")
     if model:
         attributes["llm.model"] = model
+    # A streamed call records no usage, and its prompt alone would be priced as the whole call.
+    prompt = None if kwargs.get("stream") is True else _prompt_text(kwargs)
+    if prompt:
+        attributes["llm.prompt"] = prompt
     return attributes
 
 
@@ -217,11 +246,11 @@ def _wrap_sync(create_fn):
     def wrapped_create(self, *args, **kwargs):
         if gateway.is_gateway_call(self):  # the gateway records and checks it
             return gateway.send(
-                self, create_fn, (self, *args), kwargs, lambda: _span_attributes(kwargs.get("model")), _reply_attributes
+                self, create_fn, (self, *args), kwargs, lambda: _span_attributes(kwargs), _reply_attributes
             )
         model = kwargs.get("model")
         t0 = time.perf_counter()
-        with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(model)) as span:
+        with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(kwargs)) as span:
             decision = None
             try:
                 from traccia.governance.pep import enforce_llm_call
@@ -247,11 +276,11 @@ def _wrap_async(create_fn):
     async def wrapped_create(self, *args, **kwargs):
         if gateway.is_gateway_call(self):  # the gateway records and checks it
             return await gateway.send_async(
-                self, create_fn, (self, *args), kwargs, lambda: _span_attributes(kwargs.get("model")), _reply_attributes
+                self, create_fn, (self, *args), kwargs, lambda: _span_attributes(kwargs), _reply_attributes
             )
         model = kwargs.get("model")
         t0 = time.perf_counter()
-        with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(model)) as span:
+        with _get_tracer("anthropic").start_as_current_span("llm.anthropic.messages", attributes=_span_attributes(kwargs)) as span:
             decision = None
             settle = _settle_now
             try:
