@@ -202,7 +202,7 @@ class Tracer:
         otel_span, _ = current_span_and_context()
         if otel_span is not None:
             from traccia.tracer.span import Span
-            # Unsampled spans keep their attributes only on the original wrapper
+            # Reuse the original wrapper to preserve the span's state
             existing = getattr(otel_span, '_traccia_span', None)
             if existing is not None:
                 return existing

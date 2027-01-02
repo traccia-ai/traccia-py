@@ -97,13 +97,13 @@ class Span:
                 self.name = name
             if attributes:
                 self._attributes.update(attributes)
-            # get_current_span() returns this wrapper instead of a new one, so
-            # attributes set through it reach the same dict.
-            try:
-                if getattr(otel_span, "_traccia_span", None) is None:
-                    otel_span._traccia_span = self
-            except Exception:
-                pass
+        # get_current_span() returns the original wrapper, sampled or not, so
+        # attributes, status, parent linkage and lifecycle state stay shared.
+        try:
+            if getattr(otel_span, "_traccia_span", None) is None:
+                otel_span._traccia_span = self
+        except Exception:
+            pass
 
     def _format_trace_state(self, trace_state) -> Optional[str]:
         """Format OTel TraceState to W3C string format."""
