@@ -6,6 +6,7 @@ import inspect
 import logging
 import threading
 import time
+import weakref
 from collections import deque
 from typing import Any, Optional
 
@@ -208,6 +209,15 @@ class RateLimitingSpanProcessor(OTelSpanProcessor):
             max_spans_per_second=max_spans_per_second,
             max_block_ms=max_block_ms,
         )
+        # Per-instance admission tracking so sibling RateLimitingSpanProcessors cannot leak admissions.
+        self._admitted: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._admitted_lock = threading.Lock()
+        reinit_after_fork(self._at_fork_reinit)
+
+    def _at_fork_reinit(self) -> None:
+        """In a child after os.fork(): the lock may be held by a thread that is gone."""
+        self._admitted_lock = threading.Lock()
+        self._admitted = weakref.WeakSet()
     
     def on_start(self, span: Any, parent_context: Optional[Any] = None) -> None:
         """Called when span starts - pass through to next processor."""
@@ -227,21 +237,27 @@ class RateLimitingSpanProcessor(OTelSpanProcessor):
         """
         # Check rate limit
         if not self.rate_limiter.acquire(span):
+            with self._admitted_lock:
+                self._admitted.discard(span)
             # Span dropped - don't pass to next processor
             return
         
         # Pass to next processor
         if self.next_processor and hasattr(self.next_processor, 'on_ended'):
-            # on_ended() forwards only the spans admitted here.
-            span._rate_limit_admitted = True
+            # on_ended() forwards only the spans admitted by this processor instance.
+            with self._admitted_lock:
+                self._admitted.add(span)
         if self.next_processor and hasattr(self.next_processor, 'on_end'):
             self.next_processor.on_end(span)
 
     def on_ended(self, span: Any) -> None:
         """Called once a Traccia span is ended - forward it if on_end() admitted it."""
-        if getattr(span, "_rate_limit_admitted", False):
-            if self.next_processor and hasattr(self.next_processor, 'on_ended'):
-                self.next_processor.on_ended(span)
+        with self._admitted_lock:
+            admitted = span in self._admitted
+            if admitted:
+                self._admitted.discard(span)
+        if admitted and self.next_processor and hasattr(self.next_processor, 'on_ended'):
+            self.next_processor.on_ended(span)
     
     def shutdown(self, timeout: Optional[float] = None) -> None:
         """Shutdown processor and log final stats; timeout (seconds) reaches a next processor that accepts it."""
