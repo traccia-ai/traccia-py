@@ -74,7 +74,7 @@ class OTLPExporter:
         
         # Convert Traccia spans to OTel ReadableSpan format
         from opentelemetry.sdk.trace.export import ReadableSpan
-        from opentelemetry.trace import SpanContext, TraceFlags, TraceState
+        from opentelemetry.trace import SpanContext, SpanKind, TraceFlags, TraceState
         from opentelemetry.sdk.trace import Resource
         from opentelemetry.trace import Status, StatusCode
         
@@ -163,12 +163,21 @@ class OTLPExporter:
                     if provider:
                         resource = provider._otel_provider.resource
                 
+                # The parent must be a SpanContext for the OTLP encoder
+                parent = None
+                if span.parent_span_id:
+                    parent = SpanContext(
+                        trace_id=trace_id,
+                        span_id=parse_span_id(span.parent_span_id),
+                        is_remote=False,
+                    )
+
                 # Create ReadableSpan
                 readable_span = ReadableSpan(
                     name=span.name,
                     context=otel_context,
-                    parent=parse_span_id(span.parent_span_id) if span.parent_span_id else None,
-                    kind=None,  # Not available in Traccia
+                    parent=parent,
+                    kind=SpanKind.INTERNAL,  # OTel default; Traccia has no span kind
                     start_time=span.start_time_ns,
                     end_time=span.end_time_ns,
                     status=otel_status,
