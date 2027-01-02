@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import contextvars
 import logging
+import math
 import os
 import queue
 import threading
@@ -338,9 +339,23 @@ def _customer_id(arguments: Dict[str, Any]) -> Optional[str]:
 
 def valid_decision(decision: Any) -> bool:
     """Accept only a decision the SDK can act on; anything else counts as no answer."""
+    if not isinstance(decision, dict):
+        return False
+    remaining = decision.get("remaining_budget_usd")
+    if remaining is not None and (
+        not isinstance(remaining, (int, float))
+        or isinstance(remaining, bool)
+        or not math.isfinite(remaining)
+    ):
+        return False
+    obligations = decision.get("obligations")
+    if obligations is not None and not isinstance(obligations, dict):
+        return False
+    reasons = decision.get("reasons")
+    if reasons is not None and not isinstance(reasons, list):
+        return False
     return (
-        isinstance(decision, dict)
-        and decision.get("effect") in DECISION_EFFECTS
+        decision.get("effect") in DECISION_EFFECTS
         and isinstance(decision.get("would_have"), bool)
         and fail_mode.valid_fields(decision)
     )
