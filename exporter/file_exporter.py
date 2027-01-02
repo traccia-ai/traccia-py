@@ -186,4 +186,8 @@ class FileExporter:
             ]
         }
         # Ensure we never raise due to serialization edge cases.
-        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        text = json.dumps(payload, ensure_ascii=False)
+        # A lone surrogate (text cut inside an emoji, an undecodable file name) cannot
+        # be written as UTF-8. Replace it; the UTF-16 round trip keeps valid pairs.
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return text.encode("utf-8")
