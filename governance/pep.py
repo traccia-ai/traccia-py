@@ -51,10 +51,20 @@ SETTLE_FAILED_ATTRIBUTE = "traccia.idempotency.settle_failed"
 DOWNSTREAM_KEY_ATTRIBUTE = "traccia.idempotency.downstream_key"
 
 
+def _valid_budget(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 def _enrich_blocked(exc: AgentBlockedError, decision: Dict[str, Any]) -> AgentBlockedError:
+    remaining = decision.get("remaining_budget_usd")
+    reasons = decision.get("reasons")
     exc.decision_id = decision.get("id")
-    exc.remaining_budget_usd = decision.get("remaining_budget_usd")
-    exc.reasons = decision.get("reasons") or []
+    exc.remaining_budget_usd = remaining if _valid_budget(remaining) else None
+    exc.reasons = reasons if isinstance(reasons, list) else []
     return exc
 
 
@@ -119,8 +129,8 @@ def _stamp_span(decision: Dict[str, Any]) -> None:
         ids = decision.get("policy_ids") or []
         if ids:
             span.set_attribute("traccia.policy.ids", ",".join(str(i) for i in ids))
-        reasons = decision.get("reasons") or []
-        if reasons:
+        reasons = decision.get("reasons")
+        if isinstance(reasons, list) and reasons:
             span.set_attribute("traccia.policy.reason", str(reasons[0])[:500])
     except Exception:
         logger.debug("Could not stamp policy attributes on span", exc_info=True)
@@ -138,7 +148,7 @@ def _stamp_attribute(key: str, value: Any) -> None:
 
 
 def _cache_budget(agent_id: str, remaining: Optional[float]) -> None:
-    if remaining is None:
+    if not _valid_budget(remaining):
         return
     with _budget_lock:
         _remaining_budget[agent_id] = (time.time(), float(remaining))
@@ -157,12 +167,12 @@ def cached_remaining_budget(agent_id: str) -> Optional[float]:
 
 
 def _blocked_message(decision: Dict[str, Any]) -> str:
-    reasons = decision.get("reasons") or []
-    reason = reasons[0] if reasons else "policy denied this call"
+    reasons = decision.get("reasons")
+    reason = reasons[0] if isinstance(reasons, list) and reasons else "policy denied this call"
     remaining = decision.get("remaining_budget_usd")
     decision_id = decision.get("id") or ""
     parts = [reason]
-    if remaining is not None:
+    if _valid_budget(remaining):
         parts.append(f"remaining budget ${remaining:.2f}")
     if decision_id:
         parts.append(f"decision {decision_id}")
@@ -338,15 +348,26 @@ def _customer_id(arguments: Dict[str, Any]) -> Optional[str]:
 
 
 def valid_decision(decision: Any) -> bool:
-    """Accept only a decision the SDK can act on; anything else counts as no answer."""
+    """Accept only a decision the SDK can act on; anything else counts as no answer.
+
+    A blocking ``deny`` or ``queue`` (``would_have`` is False) stays valid even if
+    optional metadata fields are malformed; consumers ignore those fields so a
+    clear block is never turned into a fail-open allow.
+    """
     if not isinstance(decision, dict):
         return False
-    remaining = decision.get("remaining_budget_usd")
-    if remaining is not None and (
-        not isinstance(remaining, (int, float))
-        or isinstance(remaining, bool)
-        or not math.isfinite(remaining)
+    effect = decision.get("effect")
+    would_have = decision.get("would_have")
+    if (
+        effect not in DECISION_EFFECTS
+        or not isinstance(would_have, bool)
+        or not fail_mode.valid_fields(decision)
     ):
+        return False
+    if effect in ("deny", "queue") and not would_have:
+        return True
+    remaining = decision.get("remaining_budget_usd")
+    if remaining is not None and not _valid_budget(remaining):
         return False
     obligations = decision.get("obligations")
     if obligations is not None and not isinstance(obligations, dict):
@@ -354,11 +375,7 @@ def valid_decision(decision: Any) -> bool:
     reasons = decision.get("reasons")
     if reasons is not None and not isinstance(reasons, list):
         return False
-    return (
-        decision.get("effect") in DECISION_EFFECTS
-        and isinstance(decision.get("would_have"), bool)
-        and fail_mode.valid_fields(decision)
-    )
+    return True
 
 
 def _unresolved(ident: fail_mode.Identity, started_at: float, reason: str, detail: str) -> Dict[str, Any]:
