@@ -22,7 +22,7 @@ def get_current_span() -> Optional["Span"]:
 
     otel_span = effective_current_span()
     if otel_span is not None:
-        # Unsampled spans keep their attributes only on the original wrapper
+        # Reuse the original wrapper to preserve the span's state
         existing = getattr(otel_span, '_traccia_span', None)
         if existing is not None:
             return existing
