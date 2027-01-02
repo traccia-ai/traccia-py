@@ -317,6 +317,28 @@ def _quiet_evaluate(**kwargs):
         return evaluate(persist=False, progress=False, **kwargs)
 
 
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("explicit_pass", [False, True])
+def test_local_scorer_non_finite_dict_score_is_an_error(value, explicit_pass):
+    def accuracy(**kwargs):
+        return {"score": value, "passed": True} if explicit_pass else {"score": value}
+
+    result = _quiet_evaluate(
+        name="non-finite",
+        data=[{"input": {"q": "a"}}],
+        task=lambda inp: inp,
+        scorers=[accuracy],
+    )
+    panel = result.rows[0]["panels"][0]
+    score = panel["scores"][0]
+    assert score["status"] == "error"
+    assert score["reason"] == "non_finite_score"
+    assert score["score"] is None
+    assert score["passed"] is None
+    assert panel["passed"] is False
+    assert result.aggregates["pass_rate"] == 0.0
+
+
 def test_mapping_key_is_the_recorded_scorer_name():
     def score_accuracy(input, output, expected, metadata):
         return {"passed": True, "score": 1.0}
