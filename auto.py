@@ -116,7 +116,7 @@ def init(
             so an Environment Boundary policy can stop a non-production agent calling a
             production URL. Default off; also TRACCIA_CHECK_OUTBOUND_HTTP=1.
             gateway_url (str): URL of a self-hosted Traccia gateway. OpenAI chat and
-            Anthropic messages calls to it, or to https://gateway.traccia.ai, are recorded
+            Responses calls and Anthropic messages calls to it, or to https://gateway.traccia.ai, are recorded
             and policy-checked by the gateway, not the SDK, which adds trace context so the
             gateway's span joins this trace. Also TRACCIA_GATEWAY_URL.
         
