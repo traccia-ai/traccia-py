@@ -1,6 +1,9 @@
+import asyncio
 import json
 
 import pytest
+from opentelemetry import context as context_api
+from opentelemetry import trace
 
 from traccia.context.context import get_current_span
 from traccia.exporter.file_exporter import FileExporter
@@ -88,4 +91,62 @@ def test_ending_current_child_exports_original_hierarchy_once(lookup):
         assert children[0].status == SpanStatus.ERROR
         assert len(collector.spans) == 2
     finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("sample_rate", [0.0, 1.0])
+def test_nested_current_span_detaches_and_isolates_repeated_requests(
+    asynchronous, sample_rate
+):
+    provider, _ = _setup(sample_rate)
+    tracer = provider.get_tracer("test")
+    outer_root = tracer.start_span("parent")
+
+    def following(previous):
+        next_span = tracer.start_span("following")
+        try:
+            assert next_span.parent_span_id is None
+            assert next_span.context.trace_id != previous.context.trace_id
+            assert not trace.get_current_span().get_span_context().is_valid
+            return next_span.context.trace_id
+        finally:
+            next_span.end()
+
+    async def run():
+        traces = []
+        for i in range(5):
+            request = tracer.start_as_current_span(f"request-{i}")
+            if asynchronous:
+                async with request:
+                    current = get_current_span()
+                    assert current is request
+                    async with current as nested:
+                        assert nested is request
+            else:
+                with request:
+                    current = get_current_span()
+                    assert current is request
+                    with current as nested:
+                        assert nested is request
+            following(request)
+            traces.append(request.context.trace_id)
+        assert len(set(traces)) == 5
+
+    token = context_api.attach(context_api.Context())
+    try:
+        asyncio.run(run())
+        with outer_root:
+            child = tracer.start_as_current_span("child")
+            with child, get_current_span():
+                pass
+            # Leaving a child must still restore its parent.
+            assert trace.get_current_span() is outer_root._otel_span
+            sibling = tracer.start_span("sibling")
+            assert sibling.parent_span_id == outer_root.context.span_id
+            sibling.end()
+        assert not trace.get_current_span().get_span_context().is_valid
+    finally:
+        context_api.detach(token)
+        outer_root.end()
         provider.shutdown()

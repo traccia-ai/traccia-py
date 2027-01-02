@@ -52,7 +52,7 @@ class Span:
         self.tracer = tracer
         self.parent_span_id = parent_span_id
         self._ended = False
-        self._activation_token = None
+        self._activation_tokens: list[Any] = []
         # Exceptions recorded explicitly on this span (kept by identity, for its lifetime).
         # An exit doesn't record them again: wrappers like @observe record an exception
         # and re-raise it inside the span's `with` block.
@@ -380,7 +380,7 @@ class Span:
     def __enter__(self) -> "Span":
         """Enter context manager."""
         ctx = set_span_in_context(self._otel_span)
-        self._activation_token = context_api.attach(ctx)
+        self._activation_tokens.append(context_api.attach(ctx))
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
@@ -390,15 +390,16 @@ class Span:
                 self.record_escaping_exception(exc)
             self.end()
         finally:
-            if self._activation_token:
-                context_api.detach(self._activation_token)
-                self._activation_token = None
+            if self._activation_tokens:
+                token = self._activation_tokens.pop()
+                if token:
+                    context_api.detach(token)
         return False
 
     async def __aenter__(self) -> "Span":
         """Enter async context manager."""
         ctx = set_span_in_context(self._otel_span)
-        self._activation_token = context_api.attach(ctx)
+        self._activation_tokens.append(context_api.attach(ctx))
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
@@ -408,7 +409,8 @@ class Span:
                 self.record_escaping_exception(exc)
             self.end()
         finally:
-            if self._activation_token:
-                context_api.detach(self._activation_token)
-                self._activation_token = None
+            if self._activation_tokens:
+                token = self._activation_tokens.pop()
+                if token:
+                    context_api.detach(token)
         return False
