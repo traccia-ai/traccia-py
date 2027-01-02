@@ -6,8 +6,9 @@ import logging
 import threading
 import time
 import traceback
+import weakref
 from collections import deque
-from typing import Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from traccia import runtime_config
 from traccia.processors.drop_policy import DEFAULT_DROP_POLICY, DropPolicy
@@ -65,6 +66,8 @@ class BatchSpanProcessor(SpanProcessor):
         # shutdown starts; the final flush waits for them. Held strongly: a
         # span forwarded only through on_end() may have no other reference.
         self._ending: Dict[Span, None] = {}
+        # Per-instance deduplication so sibling BatchSpanProcessors do not suppress each other.
+        self._queued: weakref.WeakSet[Any] = weakref.WeakSet()
         self._accepting = True
         # Set once shutdown is closing the exporter: no export starts after it.
         self._closing = False
@@ -90,9 +93,9 @@ class BatchSpanProcessor(SpanProcessor):
         if getattr(span, "_ended", True):
             self._enqueue(span)
             return
-        if not self._wants(span):
-            return
         with self._lock:
+            if not self._wants_locked(span):
+                return
             # Shutdown waits only for spans that were ending when it started.
             if not self._shutdown:
                 self._ending[span] = None
@@ -238,6 +241,7 @@ class BatchSpanProcessor(SpanProcessor):
         self._export_lock = threading.RLock()
         self._queue = deque()
         self._ending = {}
+        self._queued = weakref.WeakSet()
         self._flush_requests = []
         self._dropped_at_close = 0
         self._taken_over = False
@@ -261,13 +265,17 @@ class BatchSpanProcessor(SpanProcessor):
     def _remaining(self) -> float:
         return max(0.0, self._shutdown_deadline - time.monotonic())
 
-    def _wants(self, span: Span) -> bool:
+    def _wants_locked(self, span: Span) -> bool:
         # Head-based sampling is recorded on SpanContext.trace_flags.
         # If a sampler is configured, traces marked as not-sampled (0) are dropped.
         if self.sampler and getattr(span.context, "trace_flags", 1) == 0:
             return False
         # Prevent double-queuing (on_end and on_ended both see the span)
-        return not getattr(span, "_batch_queued", False)
+        return span not in self._queued
+
+    def _wants(self, span: Span) -> bool:
+        with self._lock:
+            return self._wants_locked(span)
 
     def _enqueue(self, span: Span) -> None:
         with self._lock:
@@ -276,10 +284,10 @@ class BatchSpanProcessor(SpanProcessor):
     def _enqueue_locked(self, span: Span, tracked: bool = False) -> None:
         # Once shutdown starts, only spans it waits for are queued, so a steady
         # stream of new spans cannot hold the final export until the deadline.
-        if not self._accepting or (self._shutdown and not tracked) or not self._wants(span):
+        if not self._accepting or (self._shutdown and not tracked) or not self._wants_locked(span):
             return
         if self.drop_policy.handle(self._queue, span, self.max_queue_size):
-            span._batch_queued = True
+            self._queued.add(span)
             self._event.set()
 
     def _queue_ended_locked(self) -> None:
