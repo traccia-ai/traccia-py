@@ -8,7 +8,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from traccia.config import (
     validate_config,
@@ -683,10 +683,35 @@ def experiment_name(explicit, dataset, script, environ=None) -> str:
     return label
 
 
+def _eval_args(source: List[str]) -> Optional[List[str]]:
+    """Return the tokens after the ``eval`` subcommand, or None for other commands."""
+    index = 0
+    while index < len(source):
+        item = source[index]
+        if item == "--":
+            return None
+        flag, sep, _value = item.partition("=")
+        if len(flag) > 2 and flag.startswith("--") and "--config".startswith(flag):
+            if sep:
+                index += 1
+            elif index + 1 < len(source) and not source[index + 1].startswith("-"):
+                index += 2
+            else:
+                return None
+            continue
+        return source[index + 1 :] if item == "eval" else None
+    return None
+
+
 def _argv_output(argv) -> Optional[str]:
     source = [str(item) for item in (sys.argv[1:] if argv is None else argv)]
+    # Only the `eval` subcommand defines --output; ignore other subcommands so
+    # a parse error cannot overwrite an unrelated file.
+    eval_args = _eval_args(source)
+    if eval_args is None:
+        return None
     result = None
-    for index, item in enumerate(source):
+    for index, item in enumerate(eval_args):
         if item == "--":
             break
         flag, sep, value = item.partition("=")
@@ -694,8 +719,8 @@ def _argv_output(argv) -> Optional[str]:
             continue
         if sep:
             result = value or None
-        elif index + 1 < len(source) and not source[index + 1].startswith("-"):
-            result = source[index + 1]
+        elif index + 1 < len(eval_args) and not eval_args[index + 1].startswith("-"):
+            result = eval_args[index + 1]
         else:
             result = None
     return result
