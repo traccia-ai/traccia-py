@@ -244,6 +244,10 @@ def test_init_with_config_file(tmp_path):
     # Add more assertions
 ```
 
+### Spec conformance
+
+`tests/test_conformance.py` runs each scenario in the Gateway–SDK parity spec (plain, streamed, tool call, denied, provider error, cached tokens) through the OpenAI and Anthropic wrappers with the providers' HTTP mocked, and the Gemini wrapper through a stand-in for the google-genai Interactions resource, and checks every exported span against the rules in `tests/conformance/spec_v1.json`. traccia-gateway and traccia-node check the same rules and version. A known gap is listed under `expected_failures` with the spec's bug ID and the Jira story that fixes it (`untracked` if there is none yet) and runs as a strict expected failure: when your change fixes one, remove its entry. A spec change bumps `version` and updates all three repos.
+
 ### Test Organization
 
 - Unit tests go in `tests/`

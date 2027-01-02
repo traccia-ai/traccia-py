@@ -1,0 +1,173 @@
+{
+  "spec": "Gateway-SDK parity spec",
+  "version": "1.0.0",
+  "rules": {
+    "span_type": "An LLM span has span.type \"llm\", in lower case (decision 4, B1).",
+    "vendor": "llm.vendor is openai, anthropic or google_gemini, matching the provider called (decision 5, B14).",
+    "model": "llm.model is the model the provider reports it ran; llm.request.model holds the requested name when it differs (decision 3, B4).",
+    "agent_id": "agent.id is on the span (4.4).",
+    "usage": "A successful call has integer llm.usage.prompt_tokens, completion_tokens and total_tokens (4.1).",
+    "total_tokens": "llm.usage.total_tokens = prompt_tokens + completion_tokens + cache_read_tokens + cache_write_tokens (decision 1).",
+    "cache_tokens": "prompt_tokens is the uncached input; cache reads are llm.usage.cache_read_tokens and cache writes llm.usage.cache_write_tokens (decision 1, B2).",
+    "error": "A failed call has status ERROR (code 2), error.type and error.message (decision 6, B8).",
+    "denied": "A denied call has status ERROR and no billed usage (section 3, 4.3).",
+    "tool": "A tool call is recorded as a span with span.type \"tool\" and agent.tool.name, agent.tool.input and agent.tool.output (decision 8, B5).",
+    "one_name_per_fact": "No duplicate names for one fact: llm.response, llm.messages, cost_usd, bare input_tokens or output_tokens (B7)."
+  },
+  "expected_failures": [
+    {
+      "rule": "span_type",
+      "providers": [
+        "*"
+      ],
+      "scenarios": [
+        "*"
+      ],
+      "bug": "B1",
+      "story": "untracked",
+      "note": "The agent enricher writes span.type LLM."
+    },
+    {
+      "rule": "model",
+      "providers": [
+        "*"
+      ],
+      "scenarios": [
+        "plain",
+        "streamed",
+        "tool_call",
+        "cached"
+      ],
+      "bug": "B4",
+      "story": "untracked",
+      "note": "llm.model is the requested model, not the one the provider reports; llm.request.model is not written."
+    },
+    {
+      "rule": "usage",
+      "providers": [
+        "anthropic"
+      ],
+      "scenarios": [
+        "plain",
+        "tool_call",
+        "cached"
+      ],
+      "bug": "B2",
+      "story": "untracked",
+      "note": "The Anthropic wrapper writes no llm.usage.total_tokens."
+    },
+    {
+      "rule": "total_tokens",
+      "providers": [
+        "anthropic"
+      ],
+      "scenarios": [
+        "plain",
+        "tool_call",
+        "cached"
+      ],
+      "bug": "B2",
+      "story": "untracked",
+      "note": "The Anthropic wrapper writes no llm.usage.total_tokens."
+    },
+    {
+      "rule": "usage",
+      "providers": [
+        "openai",
+        "anthropic"
+      ],
+      "scenarios": [
+        "streamed"
+      ],
+      "bug": "B12",
+      "story": "TRC-493",
+      "note": "Streamed OpenAI chat and Anthropic calls record no usage."
+    },
+    {
+      "rule": "total_tokens",
+      "providers": [
+        "openai",
+        "anthropic"
+      ],
+      "scenarios": [
+        "streamed"
+      ],
+      "bug": "B12",
+      "story": "TRC-493",
+      "note": "Streamed OpenAI chat and Anthropic calls record no usage."
+    },
+    {
+      "rule": "usage",
+      "providers": [
+        "google"
+      ],
+      "scenarios": [
+        "streamed"
+      ],
+      "bug": "B12",
+      "story": "untracked",
+      "note": "A streamed Gemini interaction records no usage."
+    },
+    {
+      "rule": "total_tokens",
+      "providers": [
+        "google"
+      ],
+      "scenarios": [
+        "streamed"
+      ],
+      "bug": "B12",
+      "story": "untracked",
+      "note": "A streamed Gemini interaction records no usage."
+    },
+    {
+      "rule": "cache_tokens",
+      "providers": [
+        "*"
+      ],
+      "scenarios": [
+        "cached"
+      ],
+      "bug": "B2",
+      "story": "untracked",
+      "note": "prompt_tokens includes cached input (OpenAI, Gemini); cache reads and writes are not recorded as cache_read_tokens / cache_write_tokens."
+    },
+    {
+      "rule": "error",
+      "providers": [
+        "*"
+      ],
+      "scenarios": [
+        "provider_error"
+      ],
+      "bug": "B8",
+      "story": "untracked",
+      "note": "A failed call records an exception event and status ERROR, but no error.type or error.message."
+    },
+    {
+      "rule": "denied",
+      "providers": [
+        "openai",
+        "google"
+      ],
+      "scenarios": [
+        "denied"
+      ],
+      "bug": "none",
+      "story": "untracked",
+      "note": "The token counter adds an estimated llm.usage.prompt_tokens to a denied call."
+    },
+    {
+      "rule": "tool",
+      "providers": [
+        "*"
+      ],
+      "scenarios": [
+        "tool_call"
+      ],
+      "bug": "B5",
+      "story": "untracked",
+      "note": "@observe(as_type=\"tool\") writes arguments and result, not agent.tool.name / input / output."
+    }
+  ]
+}
