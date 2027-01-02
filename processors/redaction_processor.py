@@ -146,10 +146,13 @@ def redact_value(
     if isinstance(value, str):
         return redact_string(value) if sensitive else value
     if isinstance(value, (list, tuple)):
-        return type(value)(
+        items = (
             redact_value(v, redact_all_strings=redact_all_strings, key=key, fragments=frags, _sensitive=sensitive)
             for v in value
         )
+        # A namedtuple takes one argument per field; passing it an iterable raises.
+        make = getattr(value, "_make", None)
+        return make(items) if make else type(value)(items)
     if isinstance(value, dict):
         return {
             k: redact_value(
